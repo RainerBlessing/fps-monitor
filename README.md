@@ -1,0 +1,139 @@
+# C64U Dev Demos
+
+Small demo programs for learning/developing on the **Commodore 64
+Ultimate (C64U / Ultimate 64)**, targeting real hardware but testable
+in [VICE](https://vice-emu.sourceforge.io/) for everything that isn't
+Ultimate-64-specific.
+
+Branches / demos so far:
+
+- `master` — **FPS / turbo-speed monitor** (text mode). Raster-IRQ
+  driven 1-second timebase, a main-loop counter that scales with real
+  CPU speed, and Ultimate 64 turbo-register (`$D031`) probing with a
+  graceful "1 MHZ, no turbo hardware" fallback on plain C64/VICE.
+- `wireframe-cube` — **Rotating wireframe cube** in hires bitmap mode.
+  Fixed-point 3D rotation, XOR draw/erase, raster-synced redraw,
+  direct keyboard-matrix polling for live +/- turbo control.
+
+See the comment header of `src/main.c` on each branch for how that
+particular demo works.
+
+## Toolchain setup (Arch Linux)
+
+This documents what's actually installed on this machine and why,
+including the dead ends, so it doubles as a "how to set this up again"
+note.
+
+### 1. Compiler: llvm-mos-sdk
+
+**Don't use the `llvm-mos-bin` AUR package** — it only packages the
+LLVM/Clang binaries, not the `mos-platform` runtime (crt0 startup
+code, linker scripts, target headers like `c64.h`). Programs compile
+but there's no way to actually target the C64 with it.
+
+Also avoid the AUR `llvm-mos-git` package on a normal Arch install: it
+tries to cross-compile `compiler-rt` for the `mos-unknown-unknown`
+target, and Arch's hardened default `CFLAGS` (`-march=x86-64` etc.,
+from `/etc/makepkg.conf`) leak into that cross build. `mos-clang`
+doesn't understand `-march=x86-64` (wrong architecture entirely) and
+the build aborts.
+
+Instead, install the official prebuilt **complete SDK** release
+(compiler + platform in one tarball) directly from GitHub:
+
+```sh
+mkdir -p ~/.local/share/llvm-mos-sdk
+curl -sL -o /tmp/llvm-mos-linux.tar.xz \
+  https://github.com/llvm-mos/llvm-mos-sdk/releases/latest/download/llvm-mos-linux.tar.gz \
+  || curl -sL -o /tmp/llvm-mos-linux.tar.xz \
+  "$(curl -s https://api.github.com/repos/llvm-mos/llvm-mos-sdk/releases/latest \
+     | grep -o 'https://[^"]*llvm-mos-linux\.tar\.xz')"
+tar -xf /tmp/llvm-mos-linux.tar.xz -C ~/.local/share/llvm-mos-sdk --strip-components=1
+```
+
+(Check `https://github.com/llvm-mos/llvm-mos-sdk/releases` if the
+one-liner above doesn't resolve — asset naming has changed before.)
+
+Verify the C64 platform is actually there:
+
+```sh
+ls ~/.local/share/llvm-mos-sdk/mos-platform/c64/include
+# _6526.h  _sid.h  _vic2.h  c64.h  charset.h
+```
+
+Compile directly with clang (no build system needed for a single
+file):
+
+```sh
+~/.local/share/llvm-mos-sdk/bin/clang --target=mos-c64 -Os -o out.prg src/main.c
+```
+
+### 2. Emulator: VICE
+
+```sh
+sudo pacman -S vice
+```
+
+`x64sc` is the cycle-exact C64 emulator. Two gotchas hit during setup:
+
+- A leftover `~/.config/vice/vicerc` from an older VICE version causes
+  a "Configuration file version mismatch" popup on every launch that
+  blocks autostart. Fix: move it aside once
+  (`mv ~/.config/vice/vicerc ~/.config/vice/vicerc.bak-old`) and let
+  VICE regenerate a fresh one.
+- **VICE does not emulate the Ultimate 64's turbo registers**
+  (`$D030`/`$D031`). Reading `$D031` on VICE always returns `$FF`
+  (open-bus behavior), same as on a real plain C64. This is why both
+  demos here probe for real Ultimate hardware at startup instead of
+  trusting that register blindly (see `detect_u64_turbo()` in the
+  source) — otherwise VICE would show a bogus "48 MHz" instead of the
+  correct "no turbo hardware, 1 MHz" fallback.
+
+For headless testing/debugging without touching the emulator window,
+`x64sc -remotemonitor` opens the classic text monitor on
+`127.0.0.1:6510` (plain TCP, one command per line, e.g. `registers`,
+`m <start> <end>`, `d <start> <end>` to disassemble,
+`autostart "<path>.prg"` to load and run a new build without
+restarting the emulator).
+
+### 3. Build tooling: ninja
+
+Comes preinstalled with `vs64` (see below); a system copy also works:
+
+```sh
+sudo pacman -S ninja
+```
+
+### 4. Editor: VS Code + vs64
+
+Install the `vs64` extension (rosc.vs64) in VS Code, then point it at
+the toolchain via **user** settings
+(`~/.config/Code/User/settings.json`):
+
+```json
+{
+  "vs64.llvmInstallDir": "/home/<user>/.local/share/llvm-mos-sdk",
+  "vs64.viceExecutable": "/usr/bin/x64sc",
+  "vs64.emulatorExecutable": "/usr/bin/x64sc"
+}
+```
+
+vs64 has no project manifest — it infers everything from folder
+conventions: `.vscode/tasks.json` with a `vs64`/`build` task, source
+files under `src/`. Opening this folder, trusting it (vs64 needs full
+workspace trust to activate), and using the vs64 sidebar's Build/Run
+is then enough; it drives `ninja` + `clang` + `x64sc` itself.
+
+## Real hardware (Ultimate 64 / Ultimate 64 Elite-II)
+
+For the turbo-speed features to do anything real:
+
+1. In the Ultimate 64's config menu (U64 web interface or on-device
+   menu), set **Turbo Mode** to **"U64 Turbo Registers"**.
+2. `$D031` bits 0-3 then hold the live speed index (0-15); see the
+   `u64_mhz_table` in `src/main.c` for the index-to-MHz mapping
+   (Elite-II uses a different table from index 4 up — see the
+   [Ultimate documentation](https://1541u-documentation.readthedocs.io/en/latest/config/turbo_mode.html)).
+3. Without that menu setting (or on a plain C64), `$D031` behaves like
+   an unimplemented register — both demos here detect that and fall
+   back to a fixed "1 MHz" instead of showing a meaningless reading.
