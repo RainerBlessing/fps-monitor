@@ -1,0 +1,299 @@
+# C64 / C64U (Ultimate 64) Development Notes
+
+This is a documentation copy of the Claude Code skill
+`c64-ultimate-development` (lives at `~/.claude/skills/` on the
+machine this project was developed on, and applies automatically
+there to any C64/C64U work). It's included here for anyone reading
+this repo without that skill installed. If you update one copy,
+update the other — they aren't automatically kept in sync.
+
+Distilled from building the text-mode FPS/turbo monitor (`master`) and
+the rotating wireframe cube demo (`wireframe-cube`) in this repo. Read
+the relevant section before repeating this kind of work.
+
+## Toolchain setup
+
+**Never use the `llvm-mos-bin` AUR package.** It only ships the
+LLVM/Clang binaries, not the `mos-platform` runtime (crt0, linker
+scripts, `c64.h`/`_vic2.h`/`_6526.h` headers). Programs compile with
+no diagnostics and just don't work — there's no way to actually target
+the C64 with it, and the failure mode isn't an error, it's silence.
+
+**Also avoid the `llvm-mos-git` AUR package** on an Arch system with
+default hardened `CFLAGS`. It cross-compiles `compiler-rt` for the
+`mos-unknown-unknown` target, and Arch's `-march=x86-64` (from
+`/etc/makepkg.conf`) leaks into that cross build; `mos-clang` doesn't
+understand it (wrong architecture) and the build aborts.
+
+**Do this instead** — download the official complete SDK release
+(compiler + platform in one tarball) directly:
+
+```sh
+mkdir -p ~/.local/share/llvm-mos-sdk
+curl -sL -o /tmp/llvm-mos-linux.tar.xz \
+  "$(curl -s https://api.github.com/repos/llvm-mos/llvm-mos-sdk/releases/latest \
+     | grep -o 'https://[^"]*llvm-mos-linux\.tar\.xz')"
+tar -xf /tmp/llvm-mos-linux.tar.xz -C ~/.local/share/llvm-mos-sdk --strip-components=1
+```
+
+Verify: `ls ~/.local/share/llvm-mos-sdk/mos-platform/c64/include` should
+show `c64.h`, `_vic2.h`, `_6526.h`, `_sid.h`, `charset.h`.
+
+Compile directly, no build system needed for a single file:
+
+```sh
+~/.local/share/llvm-mos-sdk/bin/clang --target=mos-c64 -Os -o out.prg src/main.c
+```
+
+`clang -S` on this target dumps LLVM IR (LTO bitcode text), not real
+6502 assembly — the actual instruction selection happens at link time.
+To see real disassembly, always go through the full link and
+disassemble the `.prg`/`.elf`, or use the VICE monitor's `d` command
+on the loaded binary (see "Debugging via VICE remote monitor" below).
+
+**VICE** (`sudo pacman -S vice`): a leftover `~/.config/vice/vicerc`
+from an older version blocks autostart with a "Configuration file
+version mismatch" popup on every launch. Fix once:
+`mv ~/.config/vice/vicerc ~/.config/vice/vicerc.bak-old` and let VICE
+regenerate it.
+
+**vs64 VS Code extension**: no project manifest — it infers everything
+from folder conventions (`.vscode/tasks.json` with a `vs64`/`build`
+task, sources under `src/`). Point it at the toolchain via user
+settings (`~/.config/Code/User/settings.json`):
+
+```json
+{
+  "vs64.llvmInstallDir": "/home/<user>/.local/share/llvm-mos-sdk",
+  "vs64.viceExecutable": "/usr/bin/x64sc",
+  "vs64.emulatorExecutable": "/usr/bin/x64sc"
+}
+```
+
+It needs full workspace trust to activate (Restricted Mode disables
+it silently).
+
+## Ultimate 64 turbo register: VICE can't emulate it, don't trust it blindly
+
+`$D031` (bits 0-3 = speed index 0-15, see the
+[Ultimate docs](https://1541u-documentation.readthedocs.io/en/latest/config/turbo_mode.html)
+for the index→MHz table, which differs between Ultimate 64 and
+Elite-II from index 4 up) only does anything on real Ultimate 64/
+Elite-II hardware with the config menu's **Turbo Mode** set to **"U64
+Turbo Registers"**. On plain C64 hardware, in VICE, or with a
+different Turbo Mode setting, it's just an unimplemented register that
+always reads back `$FF` on write-or-no-write.
+
+**Detect it, don't assume it**: write a probe value nothing would pick
+by accident, read it back, restore the original value:
+
+```c
+static uint8_t detect_u64_turbo(void) {
+  uint8_t original = U64_SPEED;
+  uint8_t probe = (original == 0x05) ? 0x0a : 0x05;
+  U64_SPEED = probe;
+  uint8_t present = (U64_SPEED == probe);
+  U64_SPEED = original;
+  return present;
+}
+```
+
+Fall back to a fixed "1 MHz, no turbo" reading when absent — showing a
+raw `$FF`-derived value ("48 MHz" on a machine doing nothing special)
+is worse than admitting you don't know.
+
+## Raster IRQ pattern (soft vector, not the hardware vector)
+
+Standard, repeatedly-verified pattern for a C64 raster interrupt when
+you want the Kernal/BASIC ROMs to stay mapped in (so you can still
+call into the Kernal for things like character-ROM access):
+
+```c
+void irq_handler(void) {
+  VIC.irr = 0xff; // ack VIC-II interrupt latch
+  // ... plain C statements on globals only, no local arrays, no calls
+  // to other C functions that need a stack frame ...
+  asm volatile("jmp $ea81\n\t" ::: "memory");
+}
+
+static void install_irq(void) {
+  uint8_t lo = (uint8_t)((uint16_t)irq_handler & 0x00ff);
+  uint8_t hi = (uint8_t)(((uint16_t)irq_handler >> 8) & 0x00ff);
+  SEI();
+  VIC.ctrl1 &= ~0x80;   // raster compare bit 8 = 0
+  VIC.rasterline = 0;   // compare line (pick any; 0 is simplest)
+  VIC.imr = 0x01;       // enable raster interrupt only
+  CIA1.icr = 0x7f;      // disable all CIA1 interrupt sources
+  (void)CIA1.icr;       // ...and clear any pending flag
+  asm volatile("sta $0314\n\t" "stx $0315\n\t" : : "a"(lo), "x"(hi) : "memory");
+  CLI();
+}
+```
+
+**Why `jmp $ea81` and not `rti`**: the Kernal's hardware IRQ entry
+stub (`$FF48`) already pushed A/X/Y before jumping through `$0314`.
+`$ea81` is the Kernal's matching register-restore-and-RTI exit point.
+A plain `rti` would leave A/X/Y garbage on the stack.
+
+**Why the handler body can be plain C** (not hand-written asm): this
+is safe *only* because the function has no local arrays and calls no
+other C functions that would need their own stack frame — llvm-mos
+then emits no prologue to unwind, so jumping away mid-function via the
+trailing inline asm doesn't leak anything. Verify this empirically via
+the VICE monitor's disassembler if in doubt (see below) — don't just
+assume it from reading the C.
+
+**Disabling CIA1 breaks `cbm_k_getin()`/keyboard buffer.** The Kernal's
+jiffy interrupt (driven by CIA1) is what populates the keyboard
+buffer. If you disable CIA1 IRQs to install your own raster IRQ, you
+must poll the keyboard matrix directly instead (see below) — the
+Kernal call will just always return 0.
+
+## llvm-mos inline-asm gotcha: `"+m"`/`"=*m"` constraints do NOT give you a plain absolute address
+
+This cost a full debugging cycle. Writing something like:
+
+```c
+static volatile uint16_t counter;
+asm volatile("inc %0\n\t" : "+m"(counter));
+```
+
+does **not** lower to `inc <absolute address of counter>` on this
+backend, unlike what you'd expect from x86/ARM inline asm intuition.
+Instead it materializes the operand as an *indirect pointer through a
+zero-page scratch location*, loaded via a multi-instruction preamble
+before your asm text runs. If your asm text assumes `%0` is a plain
+absolute address (e.g. `inc %0` meaning "increment this memory cell
+directly"), the actual generated code increments the *pointer* in
+zero page, not the target — silently wrong, no compiler warning.
+
+**Fix**: don't touch shared C globals via memory-operand inline asm at
+all. Do the actual logic in plain C statements (ordinary reads/writes
+of the global), and use inline asm only for instructions with no C
+equivalent (hardware-fixed jumps/addresses like `jmp $ea81`, vector
+pokes to `$0314`/`$0315`). This is also simpler to read and to verify.
+
+**When you must hand-verify generated code**: use the VICE remote
+monitor's `d <start> <end>` disassembler on the *actual loaded
+binary*, not `clang -S` (which on this target only dumps LTO IR, see
+above). Confirm addressing modes are what you expect (absolute/zero-page
+direct, not indirect-via-pointer) before trusting a hot path.
+
+## VIC-II hires bitmap mode
+
+Standard setup, avoiding the character-ROM shadow (`$1000-$1FFF` /
+`$9000-$9FFF`) and any collision with the loaded program (`$0801`
+upward):
+
+```c
+#define VIC_BANK1_SCREEN ((volatile uint8_t *)0x4000) // 1000 bytes, per-cell colors
+#define VIC_BANK1_BITMAP ((volatile uint8_t *)0x6000) // 8000 bytes, 320x200x1bpp
+
+static void init_bitmap(void) {
+  CIA2.pra = (CIA2.pra & 0xfc) | 0x02; // VIC bank 1 ($4000-$7FFF); inverted encoding: %11=bank0 %10=bank1 %01=bank2 %00=bank3
+  VIC.addr = 0x08;                     // screen at bank+$0000, bitmap at bank+$2000
+  VIC.ctrl1 |= 0x20;                   // BMM=1 (bitmap mode)
+}
+```
+
+CPU addressing is unaffected by the VIC bank register — that register
+only changes what the *video chip* reads for display; the CPU can
+still read/write `$4000-$7FFF` normally regardless.
+
+**Pixel addressing** (classic 6502-has-no-multiply trade-off — always
+precompute this as a table, don't multiply by 320 per pixel):
+
+```c
+static const uint16_t row_offset[25] = { 0, 320, 640, ... }; // cell_row * 320
+static const uint8_t bit_mask[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
+
+static void plot_xor(int16_t x, int16_t y) {
+  uint16_t offset = row_offset[y >> 3] + (uint16_t)(x & ~7) + (uint8_t)(y & 7);
+  VIC_BANK1_BITMAP[offset] ^= bit_mask[x & 7];
+}
+```
+
+XOR-plotting means the same `plot`/line-draw call both draws and
+erases (draw twice = restored) — the standard way to animate without
+a full-screen clear or double buffering.
+
+**Text/HUD in bitmap mode**: Kernal `printf`/`CHROUT` don't work (the
+screen-RAM byte means per-cell colors here, not character codes). If
+VIC bank 1 or 3 is selected, the VIC chip *cannot* see the character
+ROM shadow at all (only banks 0 and 2 can) — a raster-split back to
+text mode would need a second bank switch. Simpler alternative used
+here: copy needed glyphs from the character ROM into RAM once at
+startup (briefly clear CHAREN, CPU port `$01` bit 2, to expose
+`$D000-$DFFF`; screen code == PETSCII for digits, and `'A'-'Z'` are
+screen codes 1-26 in the default charset), then blit each 8-byte glyph
+as a direct memcpy into one bitmap character cell (a cell's 8 rows are
+contiguous, so this is one `memcpy(dst, glyph, 8)`, no per-pixel
+plotting needed).
+
+**Avoid visible tearing**: a free-running redraw loop starts erasing/
+redrawing at a random point in the video scan, visible as tearing.
+Fix with a cheap raster-position wait before each frame's redraw:
+
+```c
+static void wait_raster(uint8_t line) {
+  while (VIC.rasterline != line) {}
+}
+```
+
+This also caps your loop rate at the video refresh rate (50 Hz PAL) —
+useful as an implicit vsync, and it makes "loop passes per second" a
+meaningful "are we keeping up with 50Hz" metric instead of an
+unbounded number.
+
+## Keyboard matrix polling (needed once CIA1 IRQs are disabled)
+
+CIA1 `$DC00`=Port A (column select, write 0 to select), `$DC01`=Port B
+(row read, 0 = pressed). From the
+[C64-Wiki keyboard matrix table](https://www.c64-wiki.com/wiki/Keyboard) —
+**verify against the raw table yourself if you need other keys**, not
+a prose summary of it (a web-fetch summarization tool got the row
+number wrong once mid-task; the raw PA/PB grid was correct). `'+'` is
+PA5/PB0, `'-'` is PA5/PB3:
+
+```c
+CIA1.pra = 0xdf; // select column PA5 only (clear that bit)
+uint8_t rows = CIA1.prb;
+CIA1.pra = 0xff; // deselect
+if (!(rows & 0x01)) { /* '+' pressed */ }
+if (!(rows & 0x08)) { /* '-' pressed */ }
+```
+
+If the Kernal's default jiffy IRQ is still running (you didn't install
+your own raster IRQ), wrap the read in `SEI()`/`CLI()` — the jiffy
+interrupt's own keyboard scan also touches `CIA1.pra` and could
+interleave. If you disabled CIA1 IRQs entirely (see raster IRQ
+section), no guard is needed — nothing else touches those registers.
+
+## Debugging via VICE remote monitor
+
+`x64sc -remotemonitor -autostart out.prg` opens the classic text
+monitor on `127.0.0.1:6510` (plain TCP, newline-terminated commands).
+Useful commands: `registers`, `m <start> <end>` (memory dump),
+`d <start> <end>` (disassemble), `autostart "<path>.prg"` (load a new
+build without restarting the emulator).
+
+**Critical gotcha**: *holding a monitor connection open pauses the
+emulated CPU for the entire time it's open.* Two `registers` queries
+sent 1 second apart *on the same open socket* will show identical
+register state and an unmoved cycle counter — this looks exactly like
+a hung/crashed program but isn't. To check whether the target is
+actually progressing over real time: **open a fresh connection, query,
+and close it** for each check, with real wall-clock time elapsing
+*between* separate connections (not within one held-open session).
+
+For a bitmap-mode program with no usable screen text, this also means
+you can verify a HUD update by reading the raw bitmap bytes at the
+known glyph address across two separate connections and diffing them
+byte-for-byte, rather than needing a working screenshot.
+
+**Screenshots vs. this technique**: a screenshot needs the emulator
+window to actually be visible and not obscured by something else
+(other windows, a screensaver/lock overlay) — when in doubt after an
+odd-looking screenshot, verify the emulator process is still what you
+think it is (`pgrep -af x64sc`) before concluding anything about
+program state.
