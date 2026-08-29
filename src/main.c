@@ -8,10 +8,16 @@
 // turbo active it visibly spins faster. +/- change the turbo speed
 // live (real Ultimate 64 hardware only; see detect_u64_turbo()).
 //
-// Bitmap mode needs no text-screen output, so the FPS/turbo readout
-// from the earlier text-mode version of this project doesn't apply
-// here directly -- see docs/toolchain-setup.md for that variant and
-// for the general C64U toolchain writeup.
+// A small FPS/MHz HUD is drawn directly into the bitmap (top-left
+// corner, using glyphs copied from the character ROM -- bitmap mode
+// has no text-screen output, so plain printf()/Kernal CHROUT isn't an
+// option here). FPS is loop passes per second; since the main loop is
+// raster-synced (see wait_raster()), it's capped at 50 and reads
+// below that only when a frame takes longer than one PAL frame to
+// draw -- i.e. it shows whether the demo is keeping up, not raw
+// throughput like the text-mode version's unsynced counter did.
+//
+// See README.md for the general C64U toolchain writeup.
 //
 
 #include <6502.h> // SEI()/CLI(), used only as a brief guard in poll_turbo_keys()
@@ -21,6 +27,11 @@
 
 // Ultimate 64 turbo control register (bits 0-3: speed index 0-15).
 #define U64_SPEED (*(volatile uint8_t *)0xD031)
+
+// Speed index -> MHz, for the original Ultimate 64. The Elite-II uses
+// a different table from index 4 onwards (see U64 documentation).
+static const uint8_t u64_mhz_table[16] = {1,  2,  3,  4,  5,  6,  8,  10,
+                                           12, 14, 16, 20, 24, 32, 40, 48};
 
 // Bitmap mode lives in VIC bank 1 ($4000-$7FFF), well clear of this
 // program (loaded at $0801, comfortably under $4000) and of the
@@ -80,6 +91,36 @@ static const uint8_t cube_edges[12][2] = {
 static int16_t proj_x[8], proj_y[8];
 static int16_t prev_x[8], prev_y[8];
 
+// FPS/MHz HUD, drawn in the top-left corner of the bitmap. Every cube
+// vertex stays within ~95px of screen center (see plot_xor's comment),
+// so columns 0-7 (x 0-63) are never touched by the cube -- a safe,
+// permanent home for the HUD text.
+//
+// Glyphs 0-9 are digits, 10 is 'F', 11 is 'M'. Rather than hand-drawing
+// a pixel font (easy to get subtly wrong), these are copied once at
+// startup from the real character ROM: with CHAREN (CPU port bit 2)
+// cleared, $D000-$DFFF briefly shows the character generator instead
+// of I/O registers. In the default (uppercase/graphics) character
+// set, screen code == PETSCII for digits, and 'A'-'Z' map to screen
+// codes 1-26, so 'F' is 6 and 'M' is 13; each glyph is 8 bytes.
+static uint8_t font_glyphs[12][8];
+
+static void copy_font(void) {
+  volatile uint8_t *cpu_port = (volatile uint8_t *)0x0001;
+  const uint8_t *char_rom = (const uint8_t *)0xd000;
+  uint8_t saved = *cpu_port;
+
+  SEI();
+  *cpu_port = saved & (uint8_t)~0x04; // CHAREN=0: character ROM visible
+  for (uint8_t d = 0; d < 10; d++) {
+    memcpy(font_glyphs[d], char_rom + ((0x30 + d) * 8), 8);
+  }
+  memcpy(font_glyphs[10], char_rom + (6 * 8), 8);  // 'F'
+  memcpy(font_glyphs[11], char_rom + (13 * 8), 8); // 'M'
+  *cpu_port = saved;
+  CLI();
+}
+
 // On a plain C64 (and in VICE) $D031 is unimplemented and always reads
 // back $FF, write or no write. It only reflects a real speed index on
 // an Ultimate 64/Elite-II with the menu's Turbo Mode set to "U64 Turbo
@@ -104,18 +145,64 @@ static void wait_raster(uint8_t line) {
   }
 }
 
+// Pure 1-second timebase for the FPS readout: counts raster IRQs
+// (fixed 50/sec on PAL, independent of CPU turbo speed) and raises
+// second_flag once 50 have passed. Deliberately does nothing else
+// (earlier versions also pulsed the border color here, which just
+// looked like unwanted flicker once bitmap mode was added).
+static volatile uint8_t raster_ticks = 0;
+static volatile uint8_t second_flag = 0;
+
+// Installed at the soft IRQ vector ($0314/$0315). By the time this
+// runs, the Kernal's IRQ entry stub ($FF48) has already pushed A/X/Y
+// onto the stack, so it must NOT use a plain RTI/RTS: it has to finish
+// with "jmp $ea81", the Kernal's matching register-restore-and-RTI
+// exit point. The whole body up to that jump is ordinary C, operating
+// on plain globals -- this only stays safe because the function has
+// no locals/calls that would need a stack frame, so the compiler
+// never emits a prologue to unwind.
+void irq_handler(void) {
+  VIC.irr = 0xff; // ack VIC-II interrupt latch
+  raster_ticks++;
+  if (raster_ticks >= 50) { // 50 raster IRQs = 1 second (PAL)
+    raster_ticks = 0;
+    second_flag = 1;
+  }
+  asm volatile("jmp $ea81\n\t" ::: "memory");
+}
+
+static void install_irq(void) {
+  uint8_t lo = (uint8_t)((uint16_t)irq_handler & 0x00ff);
+  uint8_t hi = (uint8_t)(((uint16_t)irq_handler >> 8) & 0x00ff);
+
+  SEI();
+
+  VIC.ctrl1 &= ~0x80; // raster compare bit 8 = 0
+  VIC.rasterline = 0; // compare at line 0
+  VIC.imr = 0x01;     // enable raster interrupt only
+
+  CIA1.icr = 0x7f; // disable all CIA1 interrupt sources
+  (void)CIA1.icr;  // ...and clear any pending flag
+
+  asm volatile("sta $0314\n\t"
+               "stx $0315\n\t"
+               :
+               : "a"(lo), "x"(hi)
+               : "memory");
+
+  CLI();
+}
+
 // Direct keyboard matrix scan for '+' and '-'. Both live in column
 // PA5; '+' is row PB0, '-' is row PB3 (C64-Wiki keyboard matrix
-// table). Kernal's default jiffy interrupt is left running (this
-// program never installs its own IRQ), so cbm_k_getin() would work
-// too -- but it also means that interrupt can touch CIA1.pra between
-// our write and read, hence the brief SEI/CLI guard.
+// table). Needed because install_irq() disabled CIA1's own interrupt,
+// which normally drives the Kernal's keyboard buffer -- so
+// cbm_k_getin() would never see a key. No locking needed around the
+// read: with CIA1 interrupts off, nothing else ever touches CIA1.pra.
 static void poll_turbo_keys(uint8_t *speed) {
-  SEI();
   CIA1.pra = 0xdf; // select column PA5 only
   uint8_t rows = CIA1.prb;
   CIA1.pra = 0xff; // deselect
-  CLI();
 
   if (!(rows & 0x01) && *speed < 15) { // '+' (PB0)
     (*speed)++;
@@ -155,6 +242,25 @@ static void init_bitmap(void) {
 static void plot_xor(int16_t x, int16_t y) {
   uint16_t offset = row_offset[y >> 3] + (uint16_t)(x & ~7) + (uint8_t)(y & 7);
   VIC_BANK1_BITMAP[offset] ^= bit_mask[x & 7];
+}
+
+// Draws one HUD glyph at a given character-cell position (not pixel
+// position). A cell's 8 rows are contiguous in the bitmap, so this is
+// a plain 8-byte overwrite -- no erase step needed, unlike the cube's
+// XOR lines, since every glyph is redrawn as a fully opaque 8x8 block.
+static void draw_char(uint8_t cell_col, uint8_t cell_row, uint8_t glyph_index) {
+  uint16_t offset = row_offset[cell_row] + (uint16_t)cell_col * 8;
+  memcpy((void *)&VIC_BANK1_BITMAP[offset], font_glyphs[glyph_index], 8);
+}
+
+static void draw_hud(uint8_t fps, uint8_t mhz) {
+  draw_char(0, 0, 10); // 'F'
+  draw_char(1, 0, fps / 10);
+  draw_char(2, 0, fps % 10);
+
+  draw_char(0, 1, 11); // 'M'
+  draw_char(1, 1, mhz / 10);
+  draw_char(2, 1, mhz % 10);
 }
 
 // Standard integer Bresenham line, XOR-plotting every pixel.
@@ -221,7 +327,11 @@ int main(void) {
   uint8_t speed = 0;
   uint8_t angle_x = 0, angle_y = 0;
   uint8_t have_prev = 0;
+  uint16_t loop_count = 0;
+  uint8_t fps = 0;
 
+  copy_font();
+  install_irq();
   init_bitmap();
 
   uint8_t has_turbo = detect_u64_turbo();
@@ -229,8 +339,11 @@ int main(void) {
     speed = U64_SPEED & 0x0f;
   }
 
+  draw_hud(0, has_turbo ? u64_mhz_table[speed] : 1);
+
   for (;;) {
     wait_raster(250); // start each frame's redraw at a fixed point
+    loop_count++;     // main-loop passes per second == the FPS readout
 
     if (have_prev) {
       draw_cube(prev_x, prev_y); // XOR-erase the previous frame
@@ -248,6 +361,18 @@ int main(void) {
 
     if (has_turbo) {
       poll_turbo_keys(&speed);
+    }
+
+    if (second_flag) {
+      SEI();
+      second_flag = 0;
+      CLI();
+
+      fps = (uint8_t)loop_count;
+      loop_count = 0;
+
+      uint8_t mhz = has_turbo ? u64_mhz_table[U64_SPEED & 0x0f] : 1;
+      draw_hud(fps, mhz);
     }
   }
 
