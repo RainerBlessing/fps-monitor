@@ -52,6 +52,16 @@ static const int8_t sin_table[256] = {
 #define COS(a) sin_table[(uint8_t)((a) + 64)]
 #define SIN(a) sin_table[(uint8_t)(a)]
 
+// Bitmap-addressing helper tables (classic 6502 trick: the chip has no
+// hardware multiply, so trade a little RAM for skipping one at
+// runtime). row_offset[cell_row] replaces "(y>>3)*320"; bit_mask[x&7]
+// replaces "0x80>>(x&7)".
+static const uint16_t row_offset[25] = {
+    0,    320,  640,  960,  1280, 1600, 1920, 2240, 2560, 2880, 3200, 3520,
+    3840, 4160, 4480, 4800, 5120, 5440, 5760, 6080, 6400, 6720, 7040, 7360,
+    7680};
+static const uint8_t bit_mask[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
+
 // Cube vertices, centered on the origin.
 #define CUBE_SIZE 55
 static const int16_t cube_verts[8][3] = {
@@ -137,13 +147,14 @@ static void init_bitmap(void) {
 // and erasing: plotting the same pixel twice restores it, so redrawing
 // the previous frame's lines before drawing the new ones erases them
 // without a full screen clear.
+//
+// No bounds check: every cube vertex is at distance CUBE_SIZE*sqrt(3)
+// (~95px) from the screen center, and rotation preserves that
+// distance, so projected coordinates can never leave the 320x200
+// bitmap -- checking per pixel would just be wasted cycles.
 static void plot_xor(int16_t x, int16_t y) {
-  if (x < 0 || x > 319 || y < 0 || y > 199) {
-    return;
-  }
-  uint16_t offset =
-      (uint16_t)(y >> 3) * 320 + (uint16_t)(x >> 3) * 8 + (uint8_t)(y & 7);
-  VIC_BANK1_BITMAP[offset] ^= (0x80 >> (x & 7));
+  uint16_t offset = row_offset[y >> 3] + (uint16_t)(x & ~7) + (uint8_t)(y & 7);
+  VIC_BANK1_BITMAP[offset] ^= bit_mask[x & 7];
 }
 
 // Standard integer Bresenham line, XOR-plotting every pixel.
@@ -191,11 +202,15 @@ static void rotate_and_project(uint8_t angle_x, uint8_t angle_y) {
     int16_t y = cube_verts[i][1];
     int16_t z = cube_verts[i][2];
 
-    // Rotate around Y, then around X. sin/cos are scaled by 127, so
-    // every product is rescaled back down by 127 afterwards.
-    int16_t x1 = (int16_t)((x * cy - z * sy) / 127);
-    int16_t z1 = (int16_t)((x * sy + z * cy) / 127);
-    int16_t y2 = (int16_t)((y * cx - z1 * sx) / 127);
+    // Rotate around Y, then around X. sin/cos are scaled by ~127, so
+    // every product needs rescaling back down afterwards -- done with
+    // a >>7 (divide by 128) instead of an exact /127: a 6502 has no
+    // hardware division, so a shift is far cheaper than a division
+    // routine, and the resulting ~0.8% scale error is invisible on a
+    // wireframe cube.
+    int16_t x1 = (int16_t)(x * cy - z * sy) >> 7;
+    int16_t z1 = (int16_t)(x * sy + z * cy) >> 7;
+    int16_t y2 = (int16_t)(y * cx - z1 * sx) >> 7;
 
     proj_x[i] = 160 + x1;
     proj_y[i] = 100 - y2; // screen Y grows downward
