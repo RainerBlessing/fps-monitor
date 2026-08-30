@@ -57,6 +57,12 @@ static const uint8_t u64_mhz_table[16] = {1,  2,  3,  4,  5,  6,  8,  10,
 #define BUF_B_SCREEN ((volatile uint8_t *)0x8000)
 #define BUF_B_BITMAP ((volatile uint8_t *)0xa000)
 
+// Indexed by a single "which buffer is on screen" flag (0=A, 1=B) so
+// the draw target and the bank-select write can never desync the way
+// two independent A/B ternaries could.
+static volatile uint8_t *const bitmap_bufs[2] = {BUF_A_BITMAP, BUF_B_BITMAP};
+static const uint8_t bank_bits[2] = {BUF_A_BANK_BITS, BUF_B_BANK_BITS};
+
 static const int8_t sin_table[256] = {
     0,   3,   6,   9,   12,  16,  19,  22,  25,  28,  31,  34,  37,  40,  43,
     46,  49,  51,  54,  57,  60,  63,  65,  68,  71,  73,  76,  78,  81,  83,
@@ -237,8 +243,8 @@ static void poll_turbo_keys(uint8_t *speed) {
 }
 
 static void init_bitmap(void) {
-  // Start showing buffer A.
-  CIA2.pra = (CIA2.pra & 0xfc) | BUF_A_BANK_BITS;
+  // Start showing buffer A (index 0).
+  CIA2.pra = (CIA2.pra & 0xfc) | bank_bits[0];
 
   // Screen/color RAM at bank+$0000, bitmap at bank+$2000: high nibble
   // = screen offset in 1K steps (0), bit 3 = bitmap offset in 8K steps
@@ -353,7 +359,7 @@ int main(void) {
   uint8_t angle_x = 0, angle_y = 0;
   uint16_t loop_count = 0;
   uint8_t fps = 0;
-  uint8_t showing_a = 1; // buffer A is on screen first (see init_bitmap())
+  uint8_t display_buf = 0; // buffer A (index 0) is on screen first (see init_bitmap())
 
   copy_font();
   install_irq();
@@ -365,6 +371,15 @@ int main(void) {
   }
   uint8_t mhz = has_turbo ? u64_mhz_table[speed] : 1;
 
+  // Prime the buffer that's already on screen (A) with a real first
+  // frame before the loop starts -- otherwise it would keep showing
+  // init_bitmap()'s blank clear until the loop's first flip completes,
+  // which can take longer than one frame at 1 MHz.
+  back_bitmap = bitmap_bufs[display_buf];
+  rotate_and_project(angle_x, angle_y);
+  draw_cube(proj_x, proj_y);
+  draw_hud(fps, mhz);
+
   for (;;) {
     loop_count++; // main-loop passes per second == the FPS readout
 
@@ -372,7 +387,8 @@ int main(void) {
     // NOT on screen. It starts fully cleared every time, so the cube
     // and HUD both need a full redraw every frame -- there's no
     // previous content to erase or preserve.
-    back_bitmap = showing_a ? BUF_B_BITMAP : BUF_A_BITMAP;
+    uint8_t next_buf = 1 - display_buf;
+    back_bitmap = bitmap_bufs[next_buf];
     memset((void *)back_bitmap, 0x00, 8000);
 
     rotate_and_project(angle_x, angle_y);
@@ -400,8 +416,8 @@ int main(void) {
     // blank), so the switch itself never happens mid-scan -- the
     // display only ever shows a complete, previously-finished frame.
     wait_raster(250);
-    CIA2.pra = (CIA2.pra & 0xfc) | (showing_a ? BUF_B_BANK_BITS : BUF_A_BANK_BITS);
-    showing_a = !showing_a;
+    CIA2.pra = (CIA2.pra & 0xfc) | bank_bits[next_buf];
+    display_buf = next_buf;
   }
 
   return 0;
