@@ -242,8 +242,26 @@ static void poll_turbo_keys(uint8_t *speed) {
   }
 }
 
-static void init_bitmap(void) {
-  // Start showing buffer A (index 0).
+// Clears both buffers while the VIC is still showing the normal text
+// screen (neither buffer overlaps $0400, so none of this is visible
+// yet). Deliberately does NOT touch the VIC bank or bitmap mode --
+// see enable_bitmap_display()'s comment for why that has to wait.
+static void init_buffers(void) {
+  // Colors only need setting once per buffer, never again -- only the
+  // pixel data changes frame to frame.
+  memset((void *)BUF_A_BITMAP, 0x00, 8000);
+  memset((void *)BUF_A_SCREEN, 0x01, 1000); // per cell: bg=black(0), fg=white(1)
+  memset((void *)BUF_B_BITMAP, 0x00, 8000);
+  memset((void *)BUF_B_SCREEN, 0x01, 1000);
+}
+
+// Switches the VIC to bitmap mode, showing buffer A. Must only be
+// called once buffer A already holds a complete first frame -- doing
+// this before that (e.g. right after init_buffers()'s memsets, or
+// worse, before them) would have the VIC display whatever raw RAM
+// bytes happen to be there for as long as they remain unwritten, i.e.
+// a brief flash of visible garbage.
+static void enable_bitmap_display(void) {
   CIA2.pra = (CIA2.pra & 0xfc) | bank_bits[0];
 
   // Screen/color RAM at bank+$0000, bitmap at bank+$2000: high nibble
@@ -253,13 +271,6 @@ static void init_bitmap(void) {
 
   // Enable bitmap mode (BMM); keep display enable/25-row/scroll defaults.
   VIC.ctrl1 |= 0x20;
-
-  // Colors only need setting once per buffer, never again -- only the
-  // pixel data changes frame to frame.
-  memset((void *)BUF_A_BITMAP, 0x00, 8000);
-  memset((void *)BUF_A_SCREEN, 0x01, 1000); // per cell: bg=black(0), fg=white(1)
-  memset((void *)BUF_B_BITMAP, 0x00, 8000);
-  memset((void *)BUF_B_SCREEN, 0x01, 1000);
 }
 
 // Sets one pixel in the back buffer's bitmap. The back buffer is
@@ -359,11 +370,11 @@ int main(void) {
   uint8_t angle_x = 0, angle_y = 0;
   uint16_t loop_count = 0;
   uint8_t fps = 0;
-  uint8_t display_buf = 0; // buffer A (index 0) is on screen first (see init_bitmap())
+  uint8_t display_buf = 0; // buffer A (index 0) is on screen first
 
   copy_font();
   install_irq();
-  init_bitmap();
+  init_buffers();
 
   uint8_t has_turbo = detect_u64_turbo();
   if (has_turbo) {
@@ -371,14 +382,15 @@ int main(void) {
   }
   uint8_t mhz = has_turbo ? u64_mhz_table[speed] : 1;
 
-  // Prime the buffer that's already on screen (A) with a real first
-  // frame before the loop starts -- otherwise it would keep showing
-  // init_bitmap()'s blank clear until the loop's first flip completes,
-  // which can take longer than one frame at 1 MHz.
+  // Draw a real first frame into buffer A while it's still off-screen
+  // (the VIC is still showing the text screen), then switch to bitmap
+  // mode only once that's done -- so the demo appears fully formed
+  // instantly, with neither a blank flash nor a garbage-RAM flash.
   back_bitmap = bitmap_bufs[display_buf];
   rotate_and_project(angle_x, angle_y);
   draw_cube(proj_x, proj_y);
   draw_hud(fps, mhz);
+  enable_bitmap_display();
 
   for (;;) {
     loop_count++; // main-loop passes per second == the FPS readout
