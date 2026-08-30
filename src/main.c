@@ -11,11 +11,19 @@
 // A small FPS/MHz HUD is drawn directly into the bitmap (top-left
 // corner, using glyphs copied from the character ROM -- bitmap mode
 // has no text-screen output, so plain printf()/Kernal CHROUT isn't an
-// option here). FPS is loop passes per second; since the main loop is
-// raster-synced (see wait_raster()), it's capped at 50 and reads
+// option here). FPS is loop passes per second; since the buffer flip
+// is raster-synced (see wait_raster()), it's capped at 50 and reads
 // below that only when a frame takes longer than one PAL frame to
 // draw -- i.e. it shows whether the demo is keeping up, not raw
 // throughput like the text-mode version's unsynced counter did.
+//
+// Double buffered: each frame is drawn completely into the VIC bank
+// that is currently NOT being displayed, then a single CIA2 bank-select
+// write flips the display to it. This makes the in-progress drawing
+// (the visible "line by line" tearing a single-buffer XOR-draw/erase
+// approach has) impossible to see -- the screen only ever shows a
+// complete, previously-finished frame, regardless of how long a frame
+// takes to build.
 //
 // See README.md for the general C64U toolchain writeup.
 //
@@ -33,12 +41,21 @@
 static const uint8_t u64_mhz_table[16] = {1,  2,  3,  4,  5,  6,  8,  10,
                                            12, 14, 16, 20, 24, 32, 40, 48};
 
-// Bitmap mode lives in VIC bank 1 ($4000-$7FFF), well clear of this
-// program (loaded at $0801, comfortably under $4000) and of the
-// character ROM shadow (which only affects the $1000-$1FFF /
-// $9000-$9FFF windows).
-#define VIC_BANK1_SCREEN ((volatile uint8_t *)0x4000) // 1000 bytes, per-cell colors
-#define VIC_BANK1_BITMAP ((volatile uint8_t *)0x6000) // 8000 bytes, 320x200x1bpp
+// Double-buffered bitmap mode: buffer A lives in VIC bank 1
+// ($4000-$7FFF), buffer B in VIC bank 2 ($8000-$BFFF). Both are well
+// clear of this program (loaded at $0801, comfortably under $4000)
+// and of the character ROM shadow (which only affects the
+// $1000-$1FFF / $9000-$9FFF windows). CIA2 port A bits 0-1 select the
+// displayed bank (inverted encoding: %11=bank0 %10=bank1 %01=bank2
+// %00=bank3); $D018's screen/bitmap offsets are bank-relative, so the
+// same VIC.addr value (0x08) works for either buffer -- only the bank
+// select needs to change to flip between them.
+#define BUF_A_BANK_BITS 0x02 // bank 1
+#define BUF_B_BANK_BITS 0x01 // bank 2
+#define BUF_A_SCREEN ((volatile uint8_t *)0x4000) // 1000 bytes, per-cell colors
+#define BUF_A_BITMAP ((volatile uint8_t *)0x6000) // 8000 bytes, 320x200x1bpp
+#define BUF_B_SCREEN ((volatile uint8_t *)0x8000)
+#define BUF_B_BITMAP ((volatile uint8_t *)0xa000)
 
 static const int8_t sin_table[256] = {
     0,   3,   6,   9,   12,  16,  19,  22,  25,  28,  31,  34,  37,  40,  43,
@@ -89,10 +106,16 @@ static const uint8_t cube_edges[12][2] = {
 };
 
 static int16_t proj_x[8], proj_y[8];
-static int16_t prev_x[8], prev_y[8];
+
+// Points at whichever buffer is currently being drawn into (the one
+// NOT on screen). Sub-frame draw progress is only ever visible in
+// this back buffer -- the display only ever shows a complete,
+// previously-finished frame, so there's no tearing regardless of how
+// long a frame takes to build.
+static volatile uint8_t *back_bitmap;
 
 // FPS/MHz HUD, drawn in the top-left corner of the bitmap. Every cube
-// vertex stays within ~95px of screen center (see plot_xor's comment),
+// vertex stays within ~95px of screen center (see plot_set's comment),
 // so columns 0-7 (x 0-63) are never touched by the cube -- a safe,
 // permanent home for the HUD text.
 //
@@ -214,43 +237,45 @@ static void poll_turbo_keys(uint8_t *speed) {
 }
 
 static void init_bitmap(void) {
-  // Select VIC bank 1 ($4000-$7FFF) via CIA2 port A bits 0-1 (%10,
-  // inverted encoding: %11=bank0 %10=bank1 %01=bank2 %00=bank3).
-  CIA2.pra = (CIA2.pra & 0xfc) | 0x02;
+  // Start showing buffer A.
+  CIA2.pra = (CIA2.pra & 0xfc) | BUF_A_BANK_BITS;
 
-  // Screen/color RAM at bank+$0000 ($4000), bitmap at bank+$2000
-  // ($6000): high nibble = screen offset in 1K steps (0), bit 3 =
-  // bitmap offset in 8K steps (1).
+  // Screen/color RAM at bank+$0000, bitmap at bank+$2000: high nibble
+  // = screen offset in 1K steps (0), bit 3 = bitmap offset in 8K steps
+  // (1). Bank-relative, so this one value serves both buffers.
   VIC.addr = 0x08;
 
   // Enable bitmap mode (BMM); keep display enable/25-row/scroll defaults.
   VIC.ctrl1 |= 0x20;
 
-  memset((void *)VIC_BANK1_BITMAP, 0x00, 8000);   // all pixels off
-  memset((void *)VIC_BANK1_SCREEN, 0x01, 1000);   // per cell: bg=black(0), fg=white(1)
+  // Colors only need setting once per buffer, never again -- only the
+  // pixel data changes frame to frame.
+  memset((void *)BUF_A_BITMAP, 0x00, 8000);
+  memset((void *)BUF_A_SCREEN, 0x01, 1000); // per cell: bg=black(0), fg=white(1)
+  memset((void *)BUF_B_BITMAP, 0x00, 8000);
+  memset((void *)BUF_B_SCREEN, 0x01, 1000);
 }
 
-// XOR-plots one pixel into the hires bitmap. Used for both drawing
-// and erasing: plotting the same pixel twice restores it, so redrawing
-// the previous frame's lines before drawing the new ones erases them
-// without a full screen clear.
+// Sets one pixel in the back buffer's bitmap. The back buffer is
+// cleared fresh at the start of every frame (see main()), so a plain
+// OR is enough -- no XOR/erase step needed, unlike the old
+// single-buffer version.
 //
 // No bounds check: every cube vertex is at distance CUBE_SIZE*sqrt(3)
 // (~95px) from the screen center, and rotation preserves that
 // distance, so projected coordinates can never leave the 320x200
 // bitmap -- checking per pixel would just be wasted cycles.
-static void plot_xor(int16_t x, int16_t y) {
+static void plot_set(int16_t x, int16_t y) {
   uint16_t offset = row_offset[y >> 3] + (uint16_t)(x & ~7) + (uint8_t)(y & 7);
-  VIC_BANK1_BITMAP[offset] ^= bit_mask[x & 7];
+  back_bitmap[offset] |= bit_mask[x & 7];
 }
 
 // Draws one HUD glyph at a given character-cell position (not pixel
-// position). A cell's 8 rows are contiguous in the bitmap, so this is
-// a plain 8-byte overwrite -- no erase step needed, unlike the cube's
-// XOR lines, since every glyph is redrawn as a fully opaque 8x8 block.
+// position) into the back buffer. A cell's 8 rows are contiguous in
+// the bitmap, so this is a plain 8-byte overwrite.
 static void draw_char(uint8_t cell_col, uint8_t cell_row, uint8_t glyph_index) {
   uint16_t offset = row_offset[cell_row] + (uint16_t)cell_col * 8;
-  memcpy((void *)&VIC_BANK1_BITMAP[offset], font_glyphs[glyph_index], 8);
+  memcpy((void *)&back_bitmap[offset], font_glyphs[glyph_index], 8);
 }
 
 static void draw_hud(uint8_t fps, uint8_t mhz) {
@@ -263,7 +288,7 @@ static void draw_hud(uint8_t fps, uint8_t mhz) {
   draw_char(2, 1, mhz % 10);
 }
 
-// Standard integer Bresenham line, XOR-plotting every pixel.
+// Standard integer Bresenham line.
 static void draw_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
   int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
   int16_t dy = (y1 > y0) ? (y0 - y1) : (y1 - y0); // negative abs(dy)
@@ -272,7 +297,7 @@ static void draw_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
   int16_t err = dx + dy;
 
   for (;;) {
-    plot_xor(x0, y0);
+    plot_set(x0, y0);
     if (x0 == x1 && y0 == y1) {
       break;
     }
@@ -326,9 +351,9 @@ static void rotate_and_project(uint8_t angle_x, uint8_t angle_y) {
 int main(void) {
   uint8_t speed = 0;
   uint8_t angle_x = 0, angle_y = 0;
-  uint8_t have_prev = 0;
   uint16_t loop_count = 0;
   uint8_t fps = 0;
+  uint8_t showing_a = 1; // buffer A is on screen first (see init_bitmap())
 
   copy_font();
   install_irq();
@@ -338,23 +363,21 @@ int main(void) {
   if (has_turbo) {
     speed = U64_SPEED & 0x0f;
   }
-
-  draw_hud(0, has_turbo ? u64_mhz_table[speed] : 1);
+  uint8_t mhz = has_turbo ? u64_mhz_table[speed] : 1;
 
   for (;;) {
-    wait_raster(250); // start each frame's redraw at a fixed point
-    loop_count++;     // main-loop passes per second == the FPS readout
+    loop_count++; // main-loop passes per second == the FPS readout
 
-    if (have_prev) {
-      draw_cube(prev_x, prev_y); // XOR-erase the previous frame
-    }
+    // Draw the next frame entirely into the buffer that is currently
+    // NOT on screen. It starts fully cleared every time, so the cube
+    // and HUD both need a full redraw every frame -- there's no
+    // previous content to erase or preserve.
+    back_bitmap = showing_a ? BUF_B_BITMAP : BUF_A_BITMAP;
+    memset((void *)back_bitmap, 0x00, 8000);
 
     rotate_and_project(angle_x, angle_y);
     draw_cube(proj_x, proj_y);
-
-    memcpy(prev_x, proj_x, sizeof(prev_x));
-    memcpy(prev_y, proj_y, sizeof(prev_y));
-    have_prev = 1;
+    draw_hud(fps, mhz);
 
     angle_x += 1;
     angle_y += 2;
@@ -370,10 +393,15 @@ int main(void) {
 
       fps = (uint8_t)loop_count;
       loop_count = 0;
-
-      uint8_t mhz = has_turbo ? u64_mhz_table[U64_SPEED & 0x0f] : 1;
-      draw_hud(fps, mhz);
+      mhz = has_turbo ? u64_mhz_table[U64_SPEED & 0x0f] : 1;
     }
+
+    // Flip to the just-finished buffer at a fixed raster line (vertical
+    // blank), so the switch itself never happens mid-scan -- the
+    // display only ever shows a complete, previously-finished frame.
+    wait_raster(250);
+    CIA2.pra = (CIA2.pra & 0xfc) | (showing_a ? BUF_B_BANK_BITS : BUF_A_BANK_BITS);
+    showing_a = !showing_a;
   }
 
   return 0;
