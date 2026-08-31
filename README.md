@@ -31,6 +31,23 @@ Both at 1 MHz (no turbo) and 48 MHz, running under
 `FPS`/`F` scales visibly with the configured turbo speed; the cube's
 `U` (vs. `C`) confirms turbo hardware/emulation was actually detected.
 
+### From real Ultimate 64 hardware
+
+Also captured directly from a real C64 Ultimate over the network (not
+an emulator), confirming the on-device turbo configuration menu:
+
+| | |
+|---|---|
+| **Turbo Control menu** — mode `C64U Turbo Registers`, `Badline Timing: Enabled` (the default this VICE patch also assumes) | ![Real hardware turbo menu](docs/screenshots/real-hardware-turbo-menu.png) |
+| **CPU Speed dropdown** — `1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 40, 48, 64 MHz`: this unit's **Elite-II** table (index 4 = 6MHz, max 64MHz) — different from the original-U64 table (index 4 = 5MHz, max 48MHz) this VICE patch currently implements | ![Real hardware CPU speed dropdown](docs/screenshots/real-hardware-speed-dropdown.png) |
+| **Turbo Control mode dropdown** — the four modes: `Off`, `Manual`, `C64U Turbo Registers` (used here and by this VICE patch), `TurboEnable Bit` (a separate, simpler on/off mode via `$D030`, not `$D031`) | ![Real hardware turbo mode dropdown](docs/screenshots/real-hardware-turbo-mode-dropdown.png) |
+
+Captured with [`tools/grab_c64u.py`](tools/grab_c64u.py) — see that
+script's docstring for the exact setup (network reachability, pointing
+the C64U's video stream at this host, starting it via the on-device
+action menu). Same crop box as the emulator screenshots above; both
+are directly comparable.
+
 ## Toolchain setup (Arch Linux)
 
 This documents what's actually installed on this machine and why,
