@@ -74,13 +74,8 @@ file):
 sudo pacman -S vice
 ```
 
-`x64sc` is the cycle-exact C64 emulator. Two gotchas hit during setup:
+`x64sc` is the cycle-exact C64 emulator.
 
-- A leftover `~/.config/vice/vicerc` from an older VICE version causes
-  a "Configuration file version mismatch" popup on every launch that
-  blocks autostart. Fix: move it aside once
-  (`mv ~/.config/vice/vicerc ~/.config/vice/vicerc.bak-old`) and let
-  VICE regenerate a fresh one.
 - **Stock VICE does not emulate the Ultimate 64's turbo registers**
   (`$D030`/`$D031`). Reading `$D031` on stock VICE always returns
   `$FF` (open-bus behavior), same as on a real plain C64. This is why
