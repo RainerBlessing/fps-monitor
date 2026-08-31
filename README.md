@@ -81,13 +81,24 @@ sudo pacman -S vice
   blocks autostart. Fix: move it aside once
   (`mv ~/.config/vice/vicerc ~/.config/vice/vicerc.bak-old`) and let
   VICE regenerate a fresh one.
-- **VICE does not emulate the Ultimate 64's turbo registers**
-  (`$D030`/`$D031`). Reading `$D031` on VICE always returns `$FF`
-  (open-bus behavior), same as on a real plain C64. This is why both
-  demos here probe for real Ultimate hardware at startup instead of
-  trusting that register blindly (see `detect_u64_turbo()` in the
+- **Stock VICE does not emulate the Ultimate 64's turbo registers**
+  (`$D030`/`$D031`). Reading `$D031` on stock VICE always returns
+  `$FF` (open-bus behavior), same as on a real plain C64. This is why
+  both demos here probe for real Ultimate hardware at startup instead
+  of trusting that register blindly (see `detect_u64_turbo()` in the
   source) — otherwise VICE would show a bogus "48 MHz" instead of the
   correct "no turbo hardware, 1 MHz" fallback.
+- A patched VICE that *does* emulate `$D031` (CPU/VIC-II clock
+  decoupling, opt-in `C64UTurbo` resource so default behavior for
+  everyone else is unchanged, cycle-accurate to real hardware for
+  most workloads — see the design doc linked below for what's still
+  known-imprecise) is available as a branch:
+  [`RainerBlessing/svn-mirror@c64u-turbo-mode`](https://github.com/RainerBlessing/svn-mirror/tree/c64u-turbo-mode)
+  ([diff against upstream](https://github.com/VICE-Team/svn-mirror/compare/main...RainerBlessing:svn-mirror:c64u-turbo-mode),
+  [design doc with full history, test methodology, and real-hardware
+  validation](https://github.com/RainerBlessing/svn-mirror/blob/c64u-turbo-mode/vice/docs/plans/2026-08-29-c64u-turbo-mode-design.md)).
+  Not yet submitted upstream. Build it like stock VICE (see below),
+  then run `x64sc -C64UTurbo ...` to enable turbo emulation.
 
 For headless testing/debugging without touching the emulator window,
 `x64sc -remotemonitor` opens the classic text monitor on
