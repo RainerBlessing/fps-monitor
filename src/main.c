@@ -228,18 +228,39 @@ static void install_irq(void) {
 // which normally drives the Kernal's keyboard buffer -- so
 // cbm_k_getin() would never see a key. No locking needed around the
 // read: with CIA1 interrupts off, nothing else ever touches CIA1.pra.
+//
+// Edge-triggered, not level-triggered: the main loop calls this once
+// per raster-synced frame (50Hz, regardless of turbo speed -- see the
+// wait_raster() call in main()), and a physical keypress routinely
+// spans several frames (even a "quick tap" is typically 50-150ms, i.e.
+// 2-7 frames at 50Hz). Reacting on raw pin state (as an earlier
+// version of this function did) fired once per frame for as long as
+// the key stayed down, so a single tap could bump the speed by several
+// steps at once, and the exact amount depended on press duration, not
+// intent. Tracking the previous frame's pin state and only acting on
+// the down-transition makes one tap == exactly one step, however long
+// the key happens to stay physically pressed.
 static void poll_turbo_keys(uint8_t *speed) {
+  static uint8_t plus_was_down = 0;
+  static uint8_t minus_was_down = 0;
+
   CIA1.pra = 0xdf; // select column PA5 only
   uint8_t rows = CIA1.prb;
   CIA1.pra = 0xff; // deselect
 
-  if (!(rows & 0x01) && *speed < 15) { // '+' (PB0)
+  uint8_t plus_down = !(rows & 0x01);  // '+' (PB0)
+  uint8_t minus_down = !(rows & 0x08); // '-' (PB3)
+
+  if (plus_down && !plus_was_down && *speed < 15) {
     (*speed)++;
     U64_SPEED = *speed;
-  } else if (!(rows & 0x08) && *speed > 0) { // '-' (PB3)
+  } else if (minus_down && !minus_was_down && *speed > 0) {
     (*speed)--;
     U64_SPEED = *speed;
   }
+
+  plus_was_down = plus_down;
+  minus_was_down = minus_down;
 }
 
 // Clears both buffers while the VIC is still showing the normal text
