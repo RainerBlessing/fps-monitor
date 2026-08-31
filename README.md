@@ -18,6 +18,19 @@ Branches / demos so far:
 See the comment header of `src/main.c` on each branch for how that
 particular demo works.
 
+## Screenshots
+
+Both at 1 MHz (no turbo) and 48 MHz, running under
+[the patched VICE](#2-emulator-vice) with `-C64UTurbo`:
+
+| | 1 MHz | 48 MHz |
+|---|---|---|
+| **Rotating wireframe cube** (this branch) | ![Wireframe cube at 1 MHz](docs/screenshots/wireframe-cube-1mhz.png) | ![Wireframe cube at 48 MHz](docs/screenshots/wireframe-cube-48mhz.png) |
+| **FPS / turbo-speed monitor** (`master` branch) | ![Text-mode monitor at 1 MHz](docs/screenshots/text-mode-1mhz.png) | ![Text-mode monitor at 48 MHz](docs/screenshots/text-mode-48mhz.png) |
+
+`F`/`FPS` scales visibly with the configured turbo speed; the cube's
+`U` (vs. `C`) confirms turbo hardware/emulation was actually detected.
+
 ## Toolchain setup (Arch Linux)
 
 This documents what's actually installed on this machine and why,
