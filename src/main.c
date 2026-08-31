@@ -36,8 +36,23 @@
 // Ultimate 64 turbo control register (bits 0-3: speed index 0-15).
 #define U64_SPEED (*(volatile uint8_t *)0xD031)
 
-// Speed index -> MHz, for the original Ultimate 64. The Elite-II uses
-// a different table from index 4 onwards (see U64 documentation).
+// Speed index -> MHz, for the original Ultimate 64. Per the official
+// docs (https://1541u-documentation.readthedocs.io/en/latest/config/
+// turbo_mode.html, checked 2026-08-31), the Elite-II uses a genuinely
+// different table from index 4 up (not just a higher max):
+//   index:     0  1  2  3  4  5  6   7   8   9  10  11  12  13  14  15
+//   U64:       1  2  3  4  5  6  8  10  12  14  16  20  24  32  40  48
+//   Elite-II:  1  2  3  4  6  8 10  12  14  16  20  24  32  40  48  64
+// There is no documented register to tell the two apart in software --
+// $D031's 4-bit index means different MHz depending on which physical
+// board is running it, and nothing else exposes which one that is. So
+// this table (matched in VICE's c64turbo_multiplier_table -- keep both
+// in sync) stays the U64-only one rather than guessing at a variant;
+// on an Elite-II, the MHz reading here will be wrong at index >= 4
+// (understated) until/unless a real detection mechanism turns up.
+// A newer, even faster variant ("Commodore 77", ~77MHz, AMD Artix 7
+// XC7A100T FPGA) was announced 2026-08 but has no public technical
+// documentation yet -- not represented here at all.
 static const uint8_t u64_mhz_table[16] = {1,  2,  3,  4,  5,  6,  8,  10,
                                            12, 14, 16, 20, 24, 32, 40, 48};
 
@@ -131,8 +146,9 @@ static volatile uint8_t *back_bitmap;
 // cleared, $D000-$DFFF briefly shows the character generator instead
 // of I/O registers. In the default (uppercase/graphics) character
 // set, screen code == PETSCII for digits, and 'A'-'Z' map to screen
-// codes 1-26, so 'F' is 6 and 'M' is 13; each glyph is 8 bytes.
-static uint8_t font_glyphs[12][8];
+// codes 1-26, so 'F' is 6, 'M' is 13, 'C' is 3, and 'U' is 21; each
+// glyph is 8 bytes.
+static uint8_t font_glyphs[14][8];
 
 static void copy_font(void) {
   volatile uint8_t *cpu_port = (volatile uint8_t *)0x0001;
@@ -146,6 +162,8 @@ static void copy_font(void) {
   }
   memcpy(font_glyphs[10], char_rom + (6 * 8), 8);  // 'F'
   memcpy(font_glyphs[11], char_rom + (13 * 8), 8); // 'M'
+  memcpy(font_glyphs[12], char_rom + (3 * 8), 8);  // 'C'
+  memcpy(font_glyphs[13], char_rom + (21 * 8), 8); // 'U'
   *cpu_port = saved;
   CLI();
 }
@@ -316,7 +334,11 @@ static void draw_char(uint8_t cell_col, uint8_t cell_row, uint8_t glyph_index) {
   memcpy((void *)&back_bitmap[offset], font_glyphs[glyph_index], 8);
 }
 
-static void draw_hud(uint8_t fps, uint8_t mhz) {
+// has_turbo distinguishes a real Ultimate 64/Elite-II (detect_u64_turbo()
+// found a stateful $D031) from a plain C64 or an emulator with no U64
+// turbo support -- see the comment above detect_u64_turbo(). Shown as
+// a single glyph so it costs one HUD row, same as the FPS/MHz ones.
+static void draw_hud(uint8_t fps, uint8_t mhz, uint8_t has_turbo) {
   draw_char(0, 0, 10); // 'F'
   draw_char(1, 0, fps / 10);
   draw_char(2, 0, fps % 10);
@@ -324,6 +346,8 @@ static void draw_hud(uint8_t fps, uint8_t mhz) {
   draw_char(0, 1, 11); // 'M'
   draw_char(1, 1, mhz / 10);
   draw_char(2, 1, mhz % 10);
+
+  draw_char(0, 2, has_turbo ? 13 : 12); // 'U' (Ultimate) / 'C' (plain C64)
 }
 
 // Standard integer Bresenham line.
@@ -410,7 +434,7 @@ int main(void) {
   back_bitmap = bitmap_bufs[display_buf];
   rotate_and_project(angle_x, angle_y);
   draw_cube(proj_x, proj_y);
-  draw_hud(fps, mhz);
+  draw_hud(fps, mhz, has_turbo);
   enable_bitmap_display();
 
   for (;;) {
@@ -426,7 +450,7 @@ int main(void) {
 
     rotate_and_project(angle_x, angle_y);
     draw_cube(proj_x, proj_y);
-    draw_hud(fps, mhz);
+    draw_hud(fps, mhz, has_turbo);
 
     angle_x += 1;
     angle_y += 2;
