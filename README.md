@@ -160,6 +160,19 @@ files under `src/`. Opening this folder, trusting it (vs64 needs full
 workspace trust to activate), and using the vs64 sidebar's Build/Run
 is then enough; it drives `ninja` + `clang` + `x64sc` itself.
 
+## Testing (wireframe-cube branch)
+
+`make test` runs a headless regression suite (`tests/test_regressions.py`,
+driven by `tools/vice_harness.py`) against four bugs actually hit while
+developing this demo: a blank first frame, startup garbage before the
+display is enabled, the double-buffer flip not alternating the VIC
+bank, and a raster-IRQ cycle overrun. No GUI, no screenshots -- it
+builds the `.prg`, autostarts it under the patched headless `x64sc`
+(see below; a stock GTK3 build won't do -- its `-console` mode drops
+monitor output silently), and drives execution with breakpoints/
+watchpoints, dumping the exact memory it needs to real files via the
+monitor's `bsave` command. Runs in ~4 seconds, deterministic.
+
 ## Real hardware (Ultimate 64 / Ultimate 64 Elite-II)
 
 For the turbo-speed features to do anything real:
