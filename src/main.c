@@ -1,12 +1,27 @@
 //
-// C64 / C64U (Ultimate 64) rotating wireframe cube
+// C64 / C64U (Ultimate 64) rotating cube, wireframe or flat-shaded
 //
-// Hires bitmap-mode demo: a wireframe cube rotates continuously, one
-// rotation step per main-loop pass. Since the loop is NOT vsync-locked,
-// the spin speed directly reflects real CPU throughput -- on a plain
-// C64 it turns at the fixed ~1 MHz rate, on a real Ultimate 64 with
-// turbo active it visibly spins faster. +/- change the turbo speed
-// live (real Ultimate 64 hardware only; see detect_u64_turbo()).
+// Multicolor bitmap-mode demo (see mc_clear_mask's comment: 160
+// distinguishable columns, up to 4 pixel codes per 8x8 cell): a cube
+// rotates continuously, one rotation step per main-loop pass. Since
+// the loop is NOT vsync-locked, the spin speed directly reflects real
+// CPU throughput -- on a plain C64 it turns at the fixed ~1 MHz rate,
+// on a real Ultimate 64 with turbo active it visibly spins faster.
+// +/- change the turbo speed live (real Ultimate 64 hardware only;
+// see detect_u64_turbo()).
+//
+// Two render modes, switched live with the '1'/'2' keys (see
+// poll_mode_keys()):
+//   '1' -- wireframe (the original mode: 12 edges, Bresenham lines)
+//   '2' -- flat shading: each visible face solid-filled (currently
+//          all one color, FLAT_FACE_COLOR_A/B -- see face_pixel_code[]
+//          to bring back the alternating light/dark look this started
+//          with) with a black outline (see draw_faces_flat()); needs
+//          real turbo hardware, and raises the turbo speed to >=10MHz
+//          first if it isn't already (see poll_mode_keys())
+// The point is to make the FPS cost of the (much more expensive,
+// per-pixel) shaded fill directly visible against the wireframe
+// baseline at the same turbo speed.
 //
 // A small FPS/MHz HUD is drawn directly into the bitmap (top-left
 // corner, using glyphs copied from the character ROM -- bitmap mode
@@ -68,7 +83,7 @@ static const uint8_t u64_mhz_table[16] = {1,  2,  3,  4,  5,  6,  8,  10,
 #define BUF_A_BANK_BITS 0x02 // bank 1
 #define BUF_B_BANK_BITS 0x01 // bank 2
 #define BUF_A_SCREEN ((volatile uint8_t *)0x4000) // 1000 bytes, per-cell colors
-#define BUF_A_BITMAP ((volatile uint8_t *)0x6000) // 8000 bytes, 320x200x1bpp
+#define BUF_A_BITMAP ((volatile uint8_t *)0x6000) // 8000 bytes, 160x200x2bpp
 #define BUF_B_SCREEN ((volatile uint8_t *)0x8000)
 #define BUF_B_BITMAP ((volatile uint8_t *)0xa000)
 
@@ -76,6 +91,7 @@ static const uint8_t u64_mhz_table[16] = {1,  2,  3,  4,  5,  6,  8,  10,
 // the draw target and the bank-select write can never desync the way
 // two independent A/B ternaries could.
 static volatile uint8_t *const bitmap_bufs[2] = {BUF_A_BITMAP, BUF_B_BITMAP};
+static volatile uint8_t *const screen_bufs[2] = {BUF_A_SCREEN, BUF_B_SCREEN};
 static const uint8_t bank_bits[2] = {BUF_A_BANK_BITS, BUF_B_BANK_BITS};
 
 static const int8_t sin_table[256] = {
@@ -101,15 +117,89 @@ static const int8_t sin_table[256] = {
 #define COS(a) sin_table[(uint8_t)((a) + 64)]
 #define SIN(a) sin_table[(uint8_t)(a)]
 
-// Bitmap-addressing helper tables (classic 6502 trick: the chip has no
+// Bitmap-addressing helper table (classic 6502 trick: the chip has no
 // hardware multiply, so trade a little RAM for skipping one at
-// runtime). row_offset[cell_row] replaces "(y>>3)*320"; bit_mask[x&7]
-// replaces "0x80>>(x&7)".
+// runtime). row_offset[cell_row] replaces "(y>>3)*320". This grid is
+// identical for hires and multicolor bitmap mode -- a cell is still 8
+// bitmap bytes (one per scanline), each still 320 bytes per row of 8
+// scanlines -- only the *meaning* of the bits inside each byte differs
+// (see mc_clear_mask/mc_shift below), so this table needed no change
+// when this file moved from hires to multicolor bitmap mode.
 static const uint16_t row_offset[25] = {
     0,    320,  640,  960,  1280, 1600, 1920, 2240, 2560, 2880, 3200, 3520,
     3840, 4160, 4480, 4800, 5120, 5440, 5760, 6080, 6400, 6720, 7040, 7360,
     7680};
-static const uint8_t bit_mask[8] = {0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01};
+
+// Multicolor bitmap mode (VIC.ctrl1 BMM=1 *and* VIC.ctrl2 MCM=1 -- see
+// enable_bitmap_display()) packs 2 bits per pixel instead of hires'
+// 1, so each byte holds 4 pixel-pairs instead of 8 single bits, and
+// each pixel is 2 screen-pixels wide -- 160 distinguishable columns
+// across the 320-pixel-wide screen instead of hires' 320, in exchange
+// for a 2-bit color *code* per pixel instead of 1. All 4 codes are
+// used, and -- this is the key design choice -- all 4 are given a
+// single FIXED meaning for the program's entire lifetime (or for as
+// long as the current render mode is active), never a per-cell one:
+//   code 00 -> VIC.bgcolor0 ($D021): the screen background, always
+//              SCREEN_BG_COLOR. Global register, not bank-switched,
+//              but that's fine: it's a true constant, never needs to
+//              differ between frames/buffers.
+//   code 01 -> this cell's screen-RAM high nibble. Bank-switched (so
+//              correctly double-buffered), but set to the SAME value
+//              for every one of the 1000 cells in a buffer, not
+//              per-cell -- WIREFRAME_LINE_COLOR in wireframe mode,
+//              FLAT_FACE_COLOR_A in flat-shading mode (see
+//              FLAT_SCREEN_COLOR/DEFAULT_SCREEN_COLOR).
+//   code 10 -> this cell's screen-RAM low nibble, same idea: uniformly
+//              FLAT_FACE_COLOR_B in flat mode (unused/inert in
+//              wireframe mode, since nothing there ever draws a
+//              code-10 pixel).
+//   code 11 -> color RAM ($D800), NOT bank-switched -- one physical 1K
+//              nibble array shared by both buffers, so anything that
+//              needs to *differ* between buffers can't safely live
+//              here without a shadow-copy-at-flip scheme this demo
+//              doesn't have. But the outline color (WIREFRAME_LINE_COLOR)
+//              never needs to differ between buffers or frames -- it's
+//              a true constant, exactly like VIC.bgcolor0 -- so it's
+//              safe to set once in enable_bitmap_display() and never
+//              touch again, same reasoning as code 00.
+//
+// Because codes 01/10 mean the same *fixed* color everywhere rather
+// than something fill_row() decides per cell, two adjacent faces with
+// different colors sharing a cell is no longer a conflict at all: each
+// pixel in that cell just gets whichever of the two fixed codes its
+// own face uses, independently of its neighbors. An earlier version
+// gave fill_row() a full per-cell color byte to write, the classic
+// C64 hires "color clash" (whichever face's fill_row() ran last for a
+// shared cell wins, arbitrarily) -- usually a thin, tolerable seam,
+// but a face that happens to be a thin, nearly edge-on sliver (right
+// after rotating into visibility) could have almost its *entire* area
+// overwritten by a neighboring fill, making it look like it never had
+// its own color at all. Fixed codes make that failure mode impossible
+// by construction, not just less likely.
+//
+// mc_clear_mask[pos]/mc_shift[pos] (pos = pixel index 0-3 within a
+// byte, MSB-first) turn "byte" into "byte with pixel `pos` set to code
+// c": byte = (byte & mc_clear_mask[pos]) | (c << mc_shift[pos]) -- see
+// the MC_WRITE macro below, which is that expression itself.
+#define MC_BG 0
+#define MC_FG 1      // wireframe line color; flat mode's FLAT_FACE_COLOR_A
+#define MC_FACE_B 2  // flat mode's FLAT_FACE_COLOR_B; unused in wireframe
+#define MC_OUTLINE 3 // flat mode's face-boundary line; unused in wireframe
+static const uint8_t mc_clear_mask[4] = {0x3f, 0xcf, 0xf3, 0xfc};
+static const uint8_t mc_shift[4] = {6, 4, 2, 0};
+
+// The masked read-modify-write shared by plot_set(), fill_row() and
+// outline_edge() -- the only three places that write a raw pixel code
+// into the bitmap. `off`/`pos` are whatever offset/pixel-index each
+// caller already computed (their addressing differs enough -- a
+// hoisted per-row offset in fill_row(), a fresh one per point
+// elsewhere -- that it wasn't worth forcing through one addressing
+// function too). A macro, not a function: this sits in the per-pixel
+// hot loop behind every line and fill in the program, and a JSR/RTS
+// per pixel would cost real, visible FPS on exactly the comparison
+// (wireframe vs. flat-shaded) this demo exists to show.
+#define MC_WRITE(off, pos, code) \
+  (back_bitmap[off] = (back_bitmap[off] & mc_clear_mask[pos]) | ((code) << mc_shift[pos]))
 
 // Cube vertices, centered on the origin.
 #define CUBE_SIZE 55
@@ -126,7 +216,70 @@ static const uint8_t cube_edges[12][2] = {
     {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7},
 };
 
+// The 6 faces, as 4 vertex indices each. Each face is wound so that,
+// in the cube's un-rotated rest pose, (v[1]-v[0]) x (v[3]-v[0]) points
+// outward (away from the origin) -- see face_visible()'s comment for
+// why that winding is what makes backface culling work after
+// rotation, not just at rest.
+static const uint8_t cube_faces[6][4] = {
+    {0, 3, 2, 1}, // z = -CUBE_SIZE
+    {4, 5, 6, 7}, // z = +CUBE_SIZE
+    {0, 1, 5, 4}, // y = -CUBE_SIZE
+    {3, 7, 6, 2}, // y = +CUBE_SIZE
+    {0, 4, 7, 3}, // x = -CUBE_SIZE
+    {1, 2, 6, 5}, // x = +CUBE_SIZE
+};
+
+// All colors this demo uses, named by role rather than left as bare
+// palette-index literals, so changing the look is a one-line edit
+// here instead of a hunt through memset()/array calls below. Values
+// are standard C64 palette indices from c64.h (COLOR_BLACK=0 ..
+// COLOR_GRAY3=15).
+#define SCREEN_BG_COLOR COLOR_WHITE          // code 00, screen-wide (VIC.bgcolor0)
+#define WIREFRAME_LINE_COLOR COLOR_BLACK     // wireframe's code 01; flat mode's
+                                              // outline, code 11 (color RAM)
+#define FLAT_FACE_COLOR_A COLOR_BLUE         // flat mode's code 01
+#define FLAT_FACE_COLOR_B COLOR_BLUE         // flat mode's code 10 -- same as
+                                              // FLAT_FACE_COLOR_A: all faces dark
+                                              // blue, not alternating (see
+                                              // face_pixel_code[] to change that
+                                              // back to a two-tone look)
+
+// The uniform screen-RAM byte a buffer's 1000 cells all get set to,
+// picked by render_mode and applied only once per mode transition (see
+// buf_mode/main()'s loop) since -- now that codes 01/10 mean the same
+// fixed color everywhere rather than something fill_row() decides per
+// cell (see mc_clear_mask's comment) -- nothing ever needs to change a
+// single cell's byte individually again while a buffer stays in the
+// same mode:
+//   DEFAULT_SCREEN_COLOR (wireframe): WIREFRAME_LINE_COLOR in the high
+//     nibble (code 01, what draw_line()'s MC_FG pixels show); low
+//     nibble inert, nothing there ever draws a code-10 pixel.
+//   FLAT_SCREEN_COLOR (flat shading): FLAT_FACE_COLOR_A in the high
+//     nibble (code 01), FLAT_FACE_COLOR_B in the low nibble (code 10)
+//     -- see fill_face()'s `code` parameter for which of the two a
+//     given face's fill actually draws with.
+#define DEFAULT_SCREEN_COLOR ((WIREFRAME_LINE_COLOR << 4) | SCREEN_BG_COLOR)
+#define FLAT_SCREEN_COLOR ((FLAT_FACE_COLOR_A << 4) | FLAT_FACE_COLOR_B)
+
+// Which of the two flat-shading pixel codes (MC_FG or MC_FACE_B) each
+// physical face fills with. Each face keeps one fixed code -- and so
+// one fixed color, see FLAT_SCREEN_COLOR -- for its whole lifetime;
+// opposite faces (index pairs 0/1, 2/3, 4/5 in cube_faces[]) are never
+// visible at the same time, so alternating by index gives a varied,
+// stable-per-face "colored cube" look as it turns, with no actual
+// lighting math needed.
+static const uint8_t face_pixel_code[6] = {
+    MC_FG, MC_FACE_B, MC_FG, MC_FACE_B, MC_FG, MC_FACE_B,
+};
+
 static int16_t proj_x[8], proj_y[8];
+
+// Per-scanline x-extent accumulator for fill_face(). Sized for the
+// full 200-line bitmap height; only the rows a given face's ymin..ymax
+// spans are ever touched.
+static int16_t scan_xmin[200];
+static int16_t scan_xmax[200];
 
 // Points at whichever buffer is currently being drawn into (the one
 // NOT on screen). Sub-frame draw progress is only ever visible in
@@ -135,10 +288,32 @@ static int16_t proj_x[8], proj_y[8];
 // long a frame takes to build.
 static volatile uint8_t *back_bitmap;
 
+// Points at the back buffer's screen RAM. Set once to
+// DEFAULT_SCREEN_COLOR or FLAT_SCREEN_COLOR whenever a buffer's mode
+// changes (see buf_mode/main()'s loop) -- never touched per-cell or
+// per-frame, since codes 01/10's colors are fixed for a buffer's
+// entire time in a given mode (see mc_clear_mask's comment).
+static volatile uint8_t *back_screen;
+
+// Render mode, switched live via the '1'/'2' keys (see poll_mode_keys()).
+enum { MODE_WIREFRAME = 0, MODE_FLAT = 1 };
+static uint8_t render_mode = MODE_WIREFRAME;
+
+// Tracks which mode each buffer's screen RAM is currently set up for,
+// so main()'s loop only pays for a DEFAULT_SCREEN_COLOR/FLAT_SCREEN_COLOR
+// memset() on the first frame drawn into a buffer *after* render_mode
+// actually changed -- not on every frame, since nothing during normal
+// same-mode operation ever needs to touch a buffer's screen RAM again
+// once it's set (see back_screen's comment). Starts at MODE_WIREFRAME,
+// matching init_buffers()'s DEFAULT_SCREEN_COLOR fill for both buffers.
+static uint8_t buf_mode[2] = {MODE_WIREFRAME, MODE_WIREFRAME};
+
 // FPS/MHz HUD, drawn in the top-left corner of the bitmap. Every cube
 // vertex stays within ~95px of screen center (see plot_set's comment),
-// so columns 0-7 (x 0-63) are never touched by the cube -- a safe,
-// permanent home for the HUD text.
+// so cell columns 0-7 (logical x 0-63) are never touched by the cube
+// -- a safe, permanent home for the HUD text; each glyph is 2 cells
+// wide (see font_glyphs' comment), so its widest row ("F99"-style, 3
+// glyphs) only reaches columns 0-5, comfortably inside that margin.
 //
 // Glyphs 0-9 are digits, 10 is 'F', 11 is 'M'. Rather than hand-drawing
 // a pixel font (easy to get subtly wrong), these are copied once at
@@ -146,24 +321,66 @@ static volatile uint8_t *back_bitmap;
 // cleared, $D000-$DFFF briefly shows the character generator instead
 // of I/O registers. In the default (uppercase/graphics) character
 // set, screen code == PETSCII for digits, and 'A'-'Z' map to screen
-// codes 1-26, so 'F' is 6, 'M' is 13, 'C' is 3, and 'U' is 21; each
-// glyph is 8 bytes.
-static uint8_t font_glyphs[14][8];
+// codes 1-26, so 'F' is 6, 'M' is 13, 'C' is 3, and 'U' is 21.
+//
+// Each glyph is stored as 2 adjacent cells' worth of multicolor bitmap
+// bytes ([glyph][0] = left cell, [glyph][1] = right cell, 8 bytes/row
+// each) rather than squeezed into 1: the character ROM's glyphs are
+// hires-native (8 pixels wide, 1 bit each), and multicolor cells only
+// hold 4 independent pixels, so cramming one glyph into one cell needs
+// downsampling every row 8:4 -- tried first, and it lost exactly the
+// detail that tells some letters apart at this resolution: both a
+// simple "pick every other column" and an "OR pairs of columns"
+// downsampling made 'M' read as 'H' (or as illegibly solid) on real
+// hardware. Spending 2 cells per glyph instead avoids downsampling
+// altogether -- see convert_glyph_to_multicolor() -- at the cost of
+// the HUD text simply being twice as wide on screen, which the huge
+// margin above easily absorbs.
+static uint8_t font_glyphs[14][2][8];
+
+// Converts one 8-row hires glyph (src: 1 bit/pixel, 8 pixels wide) to
+// this program's multicolor format, spread losslessly across 2 cells
+// (dst[0]/dst[1]: 2 bits/pixel, 4 pixels wide each) -- source bit i
+// (0=leftmost) maps to multicolor pixel i one-to-one, in dst[0] for
+// i<4 and dst[1] for i>=4, so every source pixel survives; see
+// font_glyphs' comment for why this replaced downsampling into 1 cell.
+static void convert_glyph_to_multicolor(const uint8_t *src, uint8_t dst[2][8]) {
+  for (uint8_t r = 0; r < 8; r++) {
+    uint8_t s = src[r];
+    uint8_t left = 0, right = 0;
+    for (uint8_t p = 0; p < 4; p++) {
+      if (s & (0x80 >> p)) {
+        left |= (MC_FG << mc_shift[p]);
+      }
+      if (s & (0x80 >> (p + 4))) {
+        right |= (MC_FG << mc_shift[p]);
+      }
+    }
+    dst[0][r] = left;
+    dst[1][r] = right;
+  }
+}
 
 static void copy_font(void) {
   volatile uint8_t *cpu_port = (volatile uint8_t *)0x0001;
   const uint8_t *char_rom = (const uint8_t *)0xd000;
   uint8_t saved = *cpu_port;
+  uint8_t raw[8];
 
   SEI();
   *cpu_port = saved & (uint8_t)~0x04; // CHAREN=0: character ROM visible
   for (uint8_t d = 0; d < 10; d++) {
-    memcpy(font_glyphs[d], char_rom + ((0x30 + d) * 8), 8);
+    memcpy(raw, char_rom + ((0x30 + d) * 8), 8);
+    convert_glyph_to_multicolor(raw, font_glyphs[d]);
   }
-  memcpy(font_glyphs[10], char_rom + (6 * 8), 8);  // 'F'
-  memcpy(font_glyphs[11], char_rom + (13 * 8), 8); // 'M'
-  memcpy(font_glyphs[12], char_rom + (3 * 8), 8);  // 'C'
-  memcpy(font_glyphs[13], char_rom + (21 * 8), 8); // 'U'
+  memcpy(raw, char_rom + (6 * 8), 8);
+  convert_glyph_to_multicolor(raw, font_glyphs[10]); // 'F'
+  memcpy(raw, char_rom + (13 * 8), 8);
+  convert_glyph_to_multicolor(raw, font_glyphs[11]); // 'M'
+  memcpy(raw, char_rom + (3 * 8), 8);
+  convert_glyph_to_multicolor(raw, font_glyphs[12]); // 'C'
+  memcpy(raw, char_rom + (21 * 8), 8);
+  convert_glyph_to_multicolor(raw, font_glyphs[13]); // 'U'
   *cpu_port = saved;
   CLI();
 }
@@ -241,11 +458,32 @@ static void install_irq(void) {
 }
 
 // Direct keyboard matrix scan for '+' and '-'. Both live in column
-// PA5; '+' is row PB0, '-' is row PB3 (C64-Wiki keyboard matrix
-// table). Needed because install_irq() disabled CIA1's own interrupt,
-// which normally drives the Kernal's keyboard buffer -- so
-// cbm_k_getin() would never see a key. No locking needed around the
-// read: with CIA1 interrupts off, nothing else ever touches CIA1.pra.
+// PA5; '+' is row PB0, '-' is row PB3.
+//
+// Cross-checking this got genuinely confusing, worth recording: VICE
+// ships *two* keymap files per host-keyboard type, positional
+// (gtk3_pos.vkm) and symbolic (gtk3_sym.vkm/gtk3_sym_de.vkm), and they
+// disagree with each other here --
+//   positional: minus row5/col0, plus row5/col3
+//   symbolic:   plus row5/col0, minus row5/col3
+// GTK3 VICE defaults to symbolic (see switch_keymap_file() in the
+// local patched checkout's src/keymap.c: positional is only tried
+// first on an explicit switch, symbolic is the fallback and "last
+// resort" default), which is what a plain `x64sc -default` run (no
+// keymap resource set) actually loads -- so symbolic is the one that
+// matters here, and it agrees with this file's original mapping.
+// (A previous revision "fixed" this to match the positional file
+// instead, on the mistaken assumption that was the active one --
+// undone once actually testing it showed +/- reversed.) Confirmed
+// against the CIA1 read_ciapb() logic in the local patched VICE
+// checkout (src/c64/c64cia1.c) too, the same way poll_mode_keys()'s
+// '1'/'2' mapping was verified -- that part was never in question,
+// only which keymap file's row/column pairing actually applies.
+//
+// Needed because install_irq() disabled CIA1's own interrupt, which
+// normally drives the Kernal's keyboard buffer -- so cbm_k_getin()
+// would never see a key. No locking needed around the read: with
+// CIA1 interrupts off, nothing else ever touches CIA1.pra.
 //
 // Edge-triggered, not level-triggered: the main loop calls this once
 // per raster-synced frame (50Hz, regardless of turbo speed -- see the
@@ -281,17 +519,84 @@ static void poll_turbo_keys(uint8_t *speed) {
   minus_was_down = minus_down;
 }
 
+// Speed index whose MHz (see u64_mhz_table) is the lowest one >=10 --
+// the turbo speed flat shading requires. Index 7 -> 10MHz on the U64
+// table this program reads its MHz labels from (see u64_mhz_table's
+// comment on why that stays true, if understated, on an Elite-II too:
+// index 7 there is actually 12MHz, still comfortably over the
+// threshold).
+#define MIN_FLAT_SHADING_SPEED_INDEX 7
+
+// Direct keyboard matrix scan for '1' (wireframe) and '2' (flat
+// shading), same edge-triggered approach as poll_turbo_keys() and for
+// the same reason (one physical tap must select exactly one mode, not
+// one per frame the key stays held). Both keys live in column PA7;
+// '1' is row PB0, '2' is row PB3 -- cross-checked against this
+// machine's VICE positional keymap (/usr/share/vice/C64/gtk3_pos.vkm:
+// "1 7 0 8" / "2 7 3 8") and the CIA1 read_ciapb() logic in the local
+// patched VICE checkout (src/c64/c64cia1.c), not just recalled from
+// memory -- see the c64-ultimate-development skill's warning about a
+// web summary once getting a row number wrong.
+//
+// Flat shading needs real turbo hardware (has_turbo) to mean anything
+// -- without it there's no faster speed to switch to at all, so '2' is
+// simply ignored, same as if it hadn't been pressed (matches '2'
+// having no effect prior to this mode existing). With has_turbo,
+// pressing '2' below MIN_FLAT_SHADING_SPEED_INDEX actively raises
+// *speed (and the live U64_SPEED register) up to it instead of just
+// refusing the key -- this demo is about comparing render costs at a
+// given speed, not making the user manually hunt for the right speed
+// first. '1' (back to wireframe) always works, at any speed, with or
+// without turbo.
+static void poll_mode_keys(uint8_t *mode, uint8_t has_turbo, uint8_t *speed) {
+  static uint8_t one_was_down = 0;
+  static uint8_t two_was_down = 0;
+
+  CIA1.pra = 0x7f; // select column PA7 only
+  uint8_t rows = CIA1.prb;
+  CIA1.pra = 0xff; // deselect
+
+  uint8_t one_down = !(rows & 0x01); // '1' (PB0)
+  uint8_t two_down = !(rows & 0x08); // '2' (PB3)
+
+  // Independent ifs, not if/else-if: with else-if, '1' and '2' edging
+  // down in the very same polled frame (a real possibility, not just
+  // a rolled keypress -- both live in the same 50Hz poll window) would
+  // let '1' win that frame and leave two_was_down set to 1 regardless,
+  // since the was_down update below is unconditional. '2' would then
+  // never see a fresh down-edge again until fully released and
+  // re-pressed on its own -- flat mode silently stuck unreachable.
+  // Independent ifs still can't act on both in one frame (only one
+  // mode can be active), but neither key's edge goes unconsumed: if
+  // both fire, '2' simply runs second and wins that frame.
+  if (one_down && !one_was_down) {
+    *mode = MODE_WIREFRAME;
+  }
+  if (two_down && !two_was_down && has_turbo) {
+    if (*speed < MIN_FLAT_SHADING_SPEED_INDEX) {
+      *speed = MIN_FLAT_SHADING_SPEED_INDEX;
+      U64_SPEED = *speed;
+    }
+    *mode = MODE_FLAT;
+  }
+
+  one_was_down = one_down;
+  two_was_down = two_down;
+}
+
 // Clears both buffers while the VIC is still showing the normal text
 // screen (neither buffer overlaps $0400, so none of this is visible
 // yet). Deliberately does NOT touch the VIC bank or bitmap mode --
 // see enable_bitmap_display()'s comment for why that has to wait.
 static void init_buffers(void) {
-  // Colors only need setting once per buffer, never again -- only the
-  // pixel data changes frame to frame.
+  // Both buffers start out showing wireframe's screen-RAM colors.
+  // main()'s render loop re-memsets a buffer's screen RAM only when
+  // that buffer's mode actually changes (see buf_mode[]) -- this just
+  // establishes the starting state so the first frame need not.
   memset((void *)BUF_A_BITMAP, 0x00, 8000);
-  memset((void *)BUF_A_SCREEN, 0x01, 1000); // per cell: bg=black(0), fg=white(1)
+  memset((void *)BUF_A_SCREEN, DEFAULT_SCREEN_COLOR, 1000);
   memset((void *)BUF_B_BITMAP, 0x00, 8000);
-  memset((void *)BUF_B_SCREEN, 0x01, 1000);
+  memset((void *)BUF_B_SCREEN, DEFAULT_SCREEN_COLOR, 1000);
 }
 
 // Switches the VIC to bitmap mode, showing buffer A. Must only be
@@ -308,44 +613,74 @@ static void enable_bitmap_display(void) {
   // (1). Bank-relative, so this one value serves both buffers.
   VIC.addr = 0x08;
 
-  // Enable bitmap mode (BMM); keep display enable/25-row/scroll defaults.
-  VIC.ctrl1 |= 0x20;
+  // Multicolor pixel-pair codes 00 and 11's colors -- see
+  // mc_clear_mask's comment. Neither is bank-switched/double-buffered,
+  // but that's fine: both are constants for the program's whole
+  // lifetime (or, for color RAM, for as long as flat shading ever
+  // runs at all -- outline_edge() is the only thing that ever emits
+  // code 11, and always means the same color).
+  VIC.bgcolor0 = SCREEN_BG_COLOR;
+  memset((void *)COLOR_RAM, WIREFRAME_LINE_COLOR, 1000);
+
+  VIC.ctrl1 |= 0x20; // BMM=1 (bitmap mode)
+  VIC.ctrl2 |= 0x10; // MCM=1 (multicolor bitmap mode)
 }
 
-// Sets one pixel in the back buffer's bitmap. The back buffer is
-// cleared fresh at the start of every frame (see main()), so a plain
-// OR is enough -- no XOR/erase step needed, unlike the old
-// single-buffer version.
+// Sets one pixel in the back buffer's bitmap to MC_FG. Each multicolor
+// cell packs 4 pixels into one byte (2 bits each), so this is a masked
+// read-modify-write: clear the target pixel's 2 bits via mc_clear_mask,
+// then OR in MC_FG's code. A bare OR would corrupt the pixel whenever
+// it wasn't already 00 (e.g. MC_FG=01 ORed onto an existing
+// MC_FACE_B=10 pixel would silently produce MC_OUTLINE=11).
 //
 // No bounds check: every cube vertex is at distance CUBE_SIZE*sqrt(3)
 // (~95px) from the screen center, and rotation preserves that
 // distance, so projected coordinates can never leave the 320x200
-// bitmap -- checking per pixel would just be wasted cycles.
+// logical coordinate space -- checking per pixel would just be wasted
+// cycles.
+//
+// x stays in the same 0-319 logical space the rest of this file (cube
+// geometry, projection, cell addressing) always used -- only here,
+// right before the actual bitmap write, does it get halved to a
+// multicolor pixel column (0-159; see mc_clear_mask's comment). That
+// keeps this the *one* place that needed to change for the
+// hires->multicolor conversion, instead of touching CUBE_SIZE or
+// rotate_and_project()'s centering.
 static void plot_set(int16_t x, int16_t y) {
-  uint16_t offset = row_offset[y >> 3] + (uint16_t)(x & ~7) + (uint8_t)(y & 7);
-  back_bitmap[offset] |= bit_mask[x & 7];
+  uint8_t mc_x = (uint8_t)(x >> 1);
+  uint8_t pos = mc_x & 3;
+  uint16_t offset = row_offset[y >> 3] + (uint16_t)(mc_x >> 2) * 8 + (uint8_t)(y & 7);
+  MC_WRITE(offset, pos, MC_FG);
 }
 
 // Draws one HUD glyph at a given character-cell position (not pixel
 // position) into the back buffer. A cell's 8 rows are contiguous in
-// the bitmap, so this is a plain 8-byte overwrite.
+// the bitmap, so each of the glyph's 2 cells (see font_glyphs'
+// comment) is a plain 8-byte overwrite; cell_col and cell_col+1 are
+// adjacent 8-byte blocks in bitmap memory (both within the same
+// row-of-8-scanlines), so this is just two back-to-back memcpy()s.
 static void draw_char(uint8_t cell_col, uint8_t cell_row, uint8_t glyph_index) {
   uint16_t offset = row_offset[cell_row] + (uint16_t)cell_col * 8;
-  memcpy((void *)&back_bitmap[offset], font_glyphs[glyph_index], 8);
+  memcpy((void *)&back_bitmap[offset], font_glyphs[glyph_index][0], 8);
+  memcpy((void *)&back_bitmap[offset + 8], font_glyphs[glyph_index][1], 8);
 }
 
 // has_turbo distinguishes a real Ultimate 64/Elite-II (detect_u64_turbo()
 // found a stateful $D031) from a plain C64 or an emulator with no U64
 // turbo support -- see the comment above detect_u64_turbo(). Shown as
 // a single glyph so it costs one HUD row, same as the FPS/MHz ones.
+//
+// Cell columns step by 2 (0, 2, 4), not 1: each glyph is 2 cells wide
+// now (see font_glyphs' comment) -- passing consecutive columns would
+// overlap adjacent glyphs.
 static void draw_hud(uint8_t fps, uint8_t mhz, uint8_t has_turbo) {
   draw_char(0, 0, 10); // 'F'
-  draw_char(1, 0, fps / 10);
-  draw_char(2, 0, fps % 10);
+  draw_char(2, 0, fps / 10);
+  draw_char(4, 0, fps % 10);
 
   draw_char(0, 1, 11); // 'M'
-  draw_char(1, 1, mhz / 10);
-  draw_char(2, 1, mhz % 10);
+  draw_char(2, 1, mhz / 10);
+  draw_char(4, 1, mhz % 10);
 
   draw_char(0, 2, has_turbo ? 13 : 12); // 'U' (Ultimate) / 'C' (plain C64)
 }
@@ -380,6 +715,214 @@ static void draw_cube(const int16_t *xs, const int16_t *ys) {
     uint8_t a = cube_edges[i][0];
     uint8_t b = cube_edges[i][1];
     draw_line(xs[a], ys[a], xs[b], ys[b]);
+  }
+}
+
+// Orthographic backface cull for one face, using its already-projected
+// 2D screen coordinates (proj_x/proj_y) -- no separate 3D normal
+// needed. For a parallel (orthographic) projection, the Z-component of
+// a face's 3D normal has the same sign as the 2D cross product of two
+// of its edges *in the projection plane*; the only wrinkle is that
+// proj_y is screen-space (grows downward: proj_y = 100 - y2, see
+// rotate_and_project()), which negates that cross product relative to
+// the math-convention (Y-up) coordinates the sign rule assumes. This
+// formula bakes that negation in, so a positive result directly means
+// "this face's winding (see cube_faces[]) puts its outward normal
+// toward the viewer" -- verified by hand for two faces at the identity
+// rotation (angle 0): the z=+CUBE_SIZE face (visible, should face the
+// viewer) gives +4, the z=-CUBE_SIZE face (hidden behind it) gives -4.
+static uint8_t face_visible(const uint8_t *idx) {
+  int16_t ax = proj_x[idx[0]], ay = proj_y[idx[0]];
+  int16_t bx = proj_x[idx[1]], by = proj_y[idx[1]];
+  int16_t dx = proj_x[idx[3]], dy = proj_y[idx[3]];
+
+  int32_t cross =
+      (int32_t)(by - ay) * (dx - ax) - (int32_t)(bx - ax) * (dy - ay);
+  return cross > 0;
+}
+
+// Records this edge's x position at every scanline it crosses into
+// scan_xmin[]/scan_xmax[] (fill_face() takes the min/max across all 4
+// edges of a face per row). Walks y monotonically by 1 and
+// accumulates x via error terms, the same integer-DDA idea as
+// draw_line()'s Bresenham but specialized for "exactly one x per y
+// step, y always increasing" -- what a scanline polygon edge table
+// needs, regardless of how steep or shallow the edge is.
+//
+// Inclusive of both y0 and y1: a face's absolute bottommost vertex is
+// always the excluded y1 endpoint of *both* its incident edges under a
+// half-open [y0, y1) convention, so scan_xmin[]/scan_xmax[] for that
+// exact row would never get written at all and fill_face()'s
+// min<=max guard would skip it -- a real background-colored notch
+// along a face's bottom edge, only not visible currently because
+// outline_edge() happens to redraw every edge pixel afterward
+// regardless. Recording a shared vertex's row from both of its
+// incident edges (which inclusive y1 does, since the next edge's y0
+// covers the same row again) is harmless, not a double-count: both
+// edges report the same x there, and scan_xmin/scan_xmax take a
+// min/max, so the redundant second write changes nothing.
+static void edge_scan(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+  if (y0 == y1) {
+    return; // horizontal edge: no scanline crossings to record
+  }
+  if (y0 > y1) {
+    int16_t t = x0;
+    x0 = x1;
+    x1 = t;
+    t = y0;
+    y0 = y1;
+    y1 = t;
+  }
+
+  int16_t dy = y1 - y0;
+  int16_t dx = x1 - x0;
+  int8_t step = (dx >= 0) ? 1 : -1;
+  int16_t adx = (dx >= 0) ? dx : -dx;
+  int16_t x = x0;
+  int16_t err = dy >> 1; // symmetric rounding, same idea as draw_line()
+
+  for (int16_t y = y0; y <= y1; y++) {
+    if (x < scan_xmin[y]) {
+      scan_xmin[y] = x;
+    }
+    if (x > scan_xmax[y]) {
+      scan_xmax[y] = x;
+    }
+    err -= adx;
+    while (err < 0) {
+      x += step;
+      err += dy;
+    }
+  }
+}
+
+// Fills one scanline segment solid in the back buffer's bitmap with
+// pixel code `code` (MC_FG or MC_FACE_B -- see face_pixel_code[]).
+// Only touches the bitmap: since both codes' colors are fixed for the
+// whole buffer (see FLAT_SCREEN_COLOR), there's no per-cell screen-RAM
+// bookkeeping left to do here at all -- a cell showing pixels from two
+// different-colored faces just shows each at its own correct code,
+// with no clash possible (see mc_clear_mask's comment for why this
+// replaced an earlier per-cell-color-byte design that did clash).
+//
+// x0/x1 stay in the same logical 0-319 space as everywhere else in
+// this file; only this loop converts to multicolor's halved
+// pixel-column space right before writing, same as plot_set().
+static void fill_row(int16_t y, int16_t x0, int16_t x1, uint8_t code) {
+  uint8_t mc_x0 = (uint8_t)(x0 >> 1);
+  uint8_t mc_x1 = (uint8_t)(x1 >> 1);
+  uint16_t row_off = row_offset[(uint8_t)(y >> 3)];
+  uint8_t bit_row = (uint8_t)(y & 7);
+  for (uint8_t mc_x = mc_x0; mc_x <= mc_x1; mc_x++) {
+    uint16_t off = row_off + (uint16_t)(mc_x >> 2) * 8 + bit_row;
+    uint8_t pos = mc_x & 3;
+    MC_WRITE(off, pos, code);
+  }
+}
+
+// Scan-converts and fills one convex quad face, solid, in pixel code
+// `code` (see face_pixel_code[]/fill_row()).
+static void fill_face(const uint8_t *idx, uint8_t code) {
+  int16_t ymin = proj_y[idx[0]];
+  int16_t ymax = ymin;
+  for (uint8_t j = 1; j < 4; j++) {
+    int16_t y = proj_y[idx[j]];
+    if (y < ymin) {
+      ymin = y;
+    }
+    if (y > ymax) {
+      ymax = y;
+    }
+  }
+
+  for (int16_t y = ymin; y <= ymax; y++) {
+    scan_xmin[y] = 32767;
+    scan_xmax[y] = -32768;
+  }
+
+  for (uint8_t j = 0; j < 4; j++) {
+    uint8_t a = idx[j];
+    uint8_t b = idx[(j + 1) & 3];
+    edge_scan(proj_x[a], proj_y[a], proj_x[b], proj_y[b]);
+  }
+
+  for (int16_t y = ymin; y <= ymax; y++) {
+    if (scan_xmin[y] <= scan_xmax[y]) {
+      fill_row(y, scan_xmin[y], scan_xmax[y], code);
+    }
+  }
+}
+
+// Draws a genuine, pixel-precise outline along one face edge: each
+// edge pixel is coded MC_OUTLINE (color RAM, fixed to
+// WIREFRAME_LINE_COLOR once in enable_bitmap_display() -- see
+// mc_clear_mask's comment) in the bitmap, so it draws *over* whichever
+// fill color (MC_FG or MC_FACE_B) shares that cell without touching
+// those pixels, instead of recoloring the whole cell the way an
+// earlier (hires-only, pre-multicolor) version had to -- back then, a
+// cell only had one assignable color total, so "outlining" a fill
+// meant sacrificing the entire cell to solid black rather than drawing
+// a thin line through it.
+//
+// Only the bitmap needs writing, every step, same Bresenham walk as
+// draw_line()/plot_set(): MC_OUTLINE's color is a fixed constant (see
+// mc_clear_mask's comment), so unlike an earlier version, there's no
+// per-cell screen-RAM bookkeeping to do here either.
+static void outline_edge(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+  int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+  int16_t dy = (y1 > y0) ? (y0 - y1) : (y1 - y0); // negative abs(dy)
+  int16_t sx = (x0 < x1) ? 1 : -1;
+  int16_t sy = (y0 < y1) ? 1 : -1;
+  int16_t err = dx + dy;
+
+  for (;;) {
+    uint8_t mc_x = (uint8_t)(x0 >> 1);
+    uint8_t pos = mc_x & 3;
+    uint16_t off = row_offset[y0 >> 3] + (uint16_t)(mc_x >> 2) * 8 + (uint8_t)(y0 & 7);
+    MC_WRITE(off, pos, MC_OUTLINE);
+
+    if (x0 == x1 && y0 == y1) {
+      break;
+    }
+    int16_t e2 = err * 2;
+    if (e2 >= dy) {
+      err += dy;
+      x0 += sx;
+    }
+    if (e2 <= dx) {
+      err += dx;
+      y0 += sy;
+    }
+  }
+}
+
+// Flat-shading frame: cull, solid-fill each front-facing face, then
+// outline all of them. For a convex shape under orthographic
+// projection with correct culling, the visible faces (up to 3 of the
+// cube's 6) tile the silhouette without overlapping each other's
+// interior -- no depth/painter's-algorithm sort needed. The outline
+// pass runs only after every fill above is done (not interleaved
+// per-face), so a later face's fill can never paint back over an
+// earlier face's already-stamped outline.
+static void draw_faces_flat(void) {
+  uint8_t visible[6];
+
+  for (uint8_t f = 0; f < 6; f++) {
+    visible[f] = face_visible(cube_faces[f]);
+    if (visible[f]) {
+      fill_face(cube_faces[f], face_pixel_code[f]);
+    }
+  }
+
+  for (uint8_t f = 0; f < 6; f++) {
+    if (visible[f]) {
+      const uint8_t *idx = cube_faces[f];
+      for (uint8_t j = 0; j < 4; j++) {
+        uint8_t a = idx[j];
+        uint8_t b = idx[(j + 1) & 3];
+        outline_edge(proj_x[a], proj_y[a], proj_x[b], proj_y[b]);
+      }
+    }
   }
 }
 
@@ -446,10 +989,23 @@ int main(void) {
     // previous content to erase or preserve.
     uint8_t next_buf = 1 - display_buf;
     back_bitmap = bitmap_bufs[next_buf];
+    back_screen = screen_bufs[next_buf];
     memset((void *)back_bitmap, 0x00, 8000);
 
     rotate_and_project(angle_x, angle_y);
-    draw_cube(proj_x, proj_y);
+    // Only (re-)fill this buffer's screen RAM the first time it's used
+    // after render_mode actually changed -- see buf_mode's comment for
+    // why nothing needs it touched again while the mode stays the same.
+    if (buf_mode[next_buf] != render_mode) {
+      memset((void *)back_screen,
+             render_mode == MODE_FLAT ? FLAT_SCREEN_COLOR : DEFAULT_SCREEN_COLOR, 1000);
+      buf_mode[next_buf] = render_mode;
+    }
+    if (render_mode == MODE_FLAT) {
+      draw_faces_flat();
+    } else {
+      draw_cube(proj_x, proj_y);
+    }
     draw_hud(fps, mhz, has_turbo);
 
     angle_x += 1;
@@ -458,6 +1014,11 @@ int main(void) {
     if (has_turbo) {
       poll_turbo_keys(&speed);
     }
+    // Passes `speed` directly (not the once-a-second `mhz` HUD value
+    // below) so poll_mode_keys() can both gate on and, if needed,
+    // raise the *current* speed -- a +/- press and a '2' press in the
+    // same frame then interact correctly.
+    poll_mode_keys(&render_mode, has_turbo, &speed);
 
     if (second_flag) {
       SEI();

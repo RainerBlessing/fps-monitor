@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Regression tests for the wireframe-cube demo (src/main.c), covering
-four bugs that were actually hit during development:
+bugs that were actually hit during development:
 
   (a) frame 1 is not blank -- screen RAM must contain drawn geometry
   (b) no garbage on startup -- the display is initialized before the
@@ -10,9 +10,14 @@ four bugs that were actually hit during development:
       frames
   (d) no cycle overrun -- the raster IRQ completes before the next one
       fires
+  (e) flat-shading mode (render_mode == MODE_FLAT) actually fills and
+      outlines faces, in the fixed global pixel codes -- not the
+      per-cell color-clash design an earlier version had, whose
+      failure mode (thin faces losing almost all their color) was
+      only ever visible by eye, never caught by (a)-(d)
 
-All four are checked from one headless VICE run (see
-tools/vice_harness.py) -- no GUI, no screenshots. Run via `make test`.
+All are checked from one headless VICE run (see tools/vice_harness.py)
+-- no GUI, no screenshots. Run via `make test`.
 """
 import sys
 import unittest
@@ -93,6 +98,85 @@ class RasterIrqTests(unittest.TestCase):
             f"budget is {self.MAX_SAFE_IRQ_CYCLES} "
             f"(hard ceiling: {vice_harness.PAL_CYCLES_PER_FRAME} cycles/frame)",
         )
+
+
+def multicolor_codes(bitmap_bytes):
+    """Every 2-bit multicolor pixel code (0-3, MSB-first) present
+    across a raw bitmap dump -- mirrors src/main.c's mc_shift[] packing
+    (4 pixels/byte) without needing the actual cube geometry."""
+    codes = set()
+    for byte in bitmap_bytes:
+        for shift in (6, 4, 2, 0):
+            codes.add((byte >> shift) & 3)
+    return codes
+
+
+class FlatShadingTests(unittest.TestCase):
+    # (FLAT_FACE_COLOR_A << 4) | FLAT_FACE_COLOR_B in src/main.c -- both
+    # currently COLOR_BLUE (0x6), per "alle Wuerfel Flaechen dunkelblau
+    # faerben". Update this alongside those #defines if that changes.
+    FLAT_SCREEN_BYTE = 0x66
+
+    # render_mode is forced to MODE_FLAT via a direct memory poke (see
+    # vice_harness.generate_vmon), not a simulated '1'/'2' keypress --
+    # poll_mode_keys() only ever reads CIA1 and writes this same plain
+    # global on a down-edge, so poking it exercises the identical
+    # draw_faces_flat() path without faking CIA1 matrix timing. That
+    # means these tests cover the rendering pipeline (fill_face(),
+    # edge_scan(), outline_edge()), not poll_mode_keys()'s turbo-speed
+    # gate or its simultaneous-keypress edge handling -- those are
+    # plain integer/edge-detection logic best covered by reading the
+    # code, not worth the CIA1-timing complexity to simulate here.
+    def test_screen_ram_is_uniform_flat_color(self):
+        """Both buffers' screen RAM must be entirely FLAT_SCREEN_BYTE
+        once each has been redrawn in flat mode -- not a per-cell mix,
+        and not left over from wireframe's DEFAULT_SCREEN_COLOR. Bug
+        history: faces were reported not staying "abwechselnd hell-
+        und dunkelblau" (alternating light/dark blue) after the
+        multicolor conversion; the fix moved color RAM to a single
+        global constant so this must now be perfectly uniform."""
+        for buf in ("flat_a_screen", "flat_b_screen"):
+            with self.subTest(buf=buf):
+                screen = RESULT[buf]
+                self.assertTrue(
+                    all(b == self.FLAT_SCREEN_BYTE for b in screen),
+                    f"{buf} is not uniformly 0x{self.FLAT_SCREEN_BYTE:02x} "
+                    "-- flat mode's screen RAM should never vary per cell",
+                )
+
+    def test_bitmap_not_blank(self):
+        """draw_faces_flat() must actually draw something -- not a
+        blank frame (e.g. every face wrongly culled as backfacing)."""
+        for buf in ("flat_a_bitmap", "flat_b_bitmap"):
+            with self.subTest(buf=buf):
+                nonzero = sum(1 for b in RESULT[buf] if b)
+                self.assertGreater(
+                    nonzero, 0, f"{buf} is entirely blank in flat mode"
+                )
+
+    def test_bitmap_uses_both_fill_codes(self):
+        """Both MC_FG and MC_FACE_B pixel codes must appear -- confirms
+        fill_face() still alternates face_pixel_code[] per face rather
+        than collapsing to a single code (would be invisible by eye
+        now that both codes render the same color, see
+        FLAT_SCREEN_BYTE's comment -- exactly the kind of silent
+        regression an automated check catches that a screenshot
+        wouldn't)."""
+        for buf in ("flat_a_bitmap", "flat_b_bitmap"):
+            with self.subTest(buf=buf):
+                codes = multicolor_codes(RESULT[buf])
+                self.assertIn(1, codes, f"{buf} has no MC_FG (01) pixels")
+                self.assertIn(2, codes, f"{buf} has no MC_FACE_B (10) pixels")
+
+    def test_bitmap_has_outline_pixels(self):
+        """MC_OUTLINE (code 11) must appear -- confirms outline_edge()
+        actually draws the pixel-precise face-boundary outline (see
+        mc_clear_mask's comment in src/main.c for why this replaced an
+        earlier, coarser cell-recoloring design)."""
+        for buf in ("flat_a_bitmap", "flat_b_bitmap"):
+            with self.subTest(buf=buf):
+                codes = multicolor_codes(RESULT[buf])
+                self.assertIn(3, codes, f"{buf} has no MC_OUTLINE (11) pixels")
 
 
 if __name__ == "__main__":

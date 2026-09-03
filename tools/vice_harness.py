@@ -53,9 +53,14 @@ X64SC = VICE_DIR / "src" / "x64sc"
 VICE_DATA_DIR = VICE_DIR / "data"
 
 # Double buffer layout, mirrored from src/main.c -- see that file's
-# comment above BUF_A_BANK_BITS for why these exact addresses.
+# comment above BUF_A_BANK_BITS for why these exact addresses. Bitmap
+# memory is 8000 bytes either way (320x200 bits / 8), hires or
+# multicolor -- only the per-cell pixel encoding changed when this demo
+# moved to multicolor, not the buffer size.
 BUF_A_SCREEN = (0x4000, 0x43E7)  # 1000 bytes
-BUF_A_BITMAP = (0x6000, 0x7CFF)  # 8000 bytes
+BUF_A_BITMAP = (0x6000, 0x7F3F)  # 8000 bytes
+BUF_B_SCREEN = (0x8000, 0x83E7)  # 1000 bytes
+BUF_B_BITMAP = (0xA000, 0xBF3F)  # 8000 bytes
 
 # PAL: 312 raster lines * 63 cycles/line.
 PAL_CYCLES_PER_FRAME = 312 * 63
@@ -70,12 +75,13 @@ def build():
     subprocess.run(
         [str(LLVM_MOS_CLANG), "--target=mos-c64", "-Os", "-o", str(PRG), str(SRC)],
         check=True,
+        timeout=60,
     )
 
 
 def find_symbol(name):
     out = subprocess.run(
-        ["nm", "-n", str(ELF)], check=True, capture_output=True, text=True
+        ["nm", "-n", str(ELF)], check=True, capture_output=True, text=True, timeout=60
     ).stdout
     for line in out.splitlines():
         parts = line.split()
@@ -103,6 +109,7 @@ def find_irq_exit_address(irq_entry):
         check=True,
         capture_output=True,
         text=True,
+        timeout=60,
     ).stdout
     for line in out.splitlines():
         m = re.match(r"\s*([0-9a-f]+):\s+\S+(?:\s+\S+)*\s+jmp\s+\$ea81\b", line)
@@ -111,13 +118,17 @@ def find_irq_exit_address(irq_entry):
     raise HarnessError("could not find 'jmp $ea81' in irq_handler disassembly")
 
 
-def generate_vmon(irq_entry, irq_exit):
+def generate_vmon(irq_entry, irq_exit, render_mode_addr):
     dumps = {
         "frame1_screen": BUILD_DIR / "dump_frame1_screen.bin",
         "frame1_bitmap": BUILD_DIR / "dump_frame1_bitmap.bin",
         "flip1": BUILD_DIR / "dump_flip1_dd00.bin",
         "flip2": BUILD_DIR / "dump_flip2_dd00.bin",
         "flip3": BUILD_DIR / "dump_flip3_dd00.bin",
+        "flat_a_screen": BUILD_DIR / "dump_flat_a_screen.bin",
+        "flat_a_bitmap": BUILD_DIR / "dump_flat_a_bitmap.bin",
+        "flat_b_screen": BUILD_DIR / "dump_flat_b_screen.bin",
+        "flat_b_bitmap": BUILD_DIR / "dump_flat_b_bitmap.bin",
     }
     script = f"""\
 warp on
@@ -143,6 +154,32 @@ bsave "{dumps['flip2']}" 0 dd00 dd00
 goto
 bsave "{dumps['flip3']}" 0 dd00 dd00
 delete 2
+
+; --- Force flat-shading mode without simulating a real keypress.
+; poll_mode_keys() only ever *reads* CIA1 and writes render_mode on a
+; down-edge (see its comment in src/main.c) -- render_mode itself is
+; just a plain global, so poking it here drives draw_faces_flat() the
+; same way a real '2' press would, without having to fake CIA1 matrix
+; timing to land two key edges in the same 50Hz poll window.
+fill {render_mode_addr:x} {render_mode_addr:x} 1
+
+; --- Let both buffers redraw several times in flat mode -- each
+; buffer only re-memsets its screen RAM to FLAT_SCREEN_COLOR the first
+; time it's drawn *after* the mode switch (buf_mode[], see main.c's
+; loop), so this needs several flips (not just one) before both A and
+; B have converged.
+watch store dd00 dd00
+goto
+goto
+goto
+goto
+goto
+goto
+bsave "{dumps['flat_a_screen']}" 0 {BUF_A_SCREEN[0]:x} {BUF_A_SCREEN[1]:x}
+bsave "{dumps['flat_a_bitmap']}" 0 {BUF_A_BITMAP[0]:x} {BUF_A_BITMAP[1]:x}
+bsave "{dumps['flat_b_screen']}" 0 {BUF_B_SCREEN[0]:x} {BUF_B_SCREEN[1]:x}
+bsave "{dumps['flat_b_bitmap']}" 0 {BUF_B_BITMAP[0]:x} {BUF_B_BITMAP[1]:x}
+delete 3
 
 ; --- Bracket one raster-IRQ handler invocation to measure its cost in
 ; real cycles via the monitor's STOPWATCH counter.
@@ -212,11 +249,26 @@ STOPWATCH_RE = re.compile(
 
 def extract_hit(segment_text):
     """Returns (A_register_value, stopwatch_cycles) from a checkpoint
-    hit's disassembly line inside a segment, or None if there isn't one."""
+    hit's disassembly line inside a segment, or None if the segment has
+    no register-dump line at all (e.g. the checkpoint wasn't hit).
+
+    A register-dump line that's present but doesn't match
+    STOPWATCH_RE's exact token layout (a VICE output-format change,
+    say) is a *different* failure from "not hit", and worth telling
+    apart -- so that case raises immediately with the offending line,
+    instead of returning None and letting the caller report a generic
+    "breakpoints were not hit" that would send someone looking in the
+    wrong place."""
     m = STOPWATCH_RE.search(segment_text)
-    if not m:
-        return None
-    return int(m.group(1), 16), int(m.group(2))
+    if m:
+        return int(m.group(1), 16), int(m.group(2))
+    for line in segment_text.splitlines():
+        if re.search(r"\bA:[0-9A-Fa-f]{2}\b", line):
+            raise HarnessError(
+                "found a register-dump line but STOPWATCH_RE didn't match "
+                f"it -- VICE output format may have changed. Line:\n{line!r}"
+            )
+    return None
 
 
 def run_harness():
@@ -225,7 +277,8 @@ def run_harness():
     build()
     irq_entry = find_symbol("irq_handler")
     irq_exit = find_irq_exit_address(irq_entry)
-    dumps = generate_vmon(irq_entry, irq_exit)
+    render_mode_addr = find_symbol("render_mode")
+    dumps = generate_vmon(irq_entry, irq_exit, render_mode_addr)
     transcript = run_vice()
     segments = split_command_segments(transcript)
 
@@ -252,6 +305,10 @@ def run_harness():
         "frame1_bitmap": dumps["frame1_bitmap"].read_bytes(),
         "flip_bytes": [dumps[k].read_bytes()[0] for k in ("flip1", "flip2", "flip3")],
         "irq_cycles": irq_exit_hit[1] - irq_entry_hit[1],
+        "flat_a_screen": dumps["flat_a_screen"].read_bytes(),
+        "flat_a_bitmap": dumps["flat_a_bitmap"].read_bytes(),
+        "flat_b_screen": dumps["flat_b_screen"].read_bytes(),
+        "flat_b_bitmap": dumps["flat_b_bitmap"].read_bytes(),
         "transcript": transcript,
     }
 

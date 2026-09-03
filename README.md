@@ -11,9 +11,12 @@ Branches / demos so far:
   driven 1-second timebase, a main-loop counter that scales with real
   CPU speed, and Ultimate 64 turbo-register (`$D031`) probing with a
   graceful "1 MHZ, no turbo hardware" fallback on plain C64/VICE.
-- `wireframe-cube` — **Rotating wireframe cube** in hires bitmap mode.
-  Fixed-point 3D rotation, XOR draw/erase, raster-synced redraw,
-  direct keyboard-matrix polling for live +/- turbo control.
+- `wireframe-cube` — **Rotating cube** in VIC-II multicolor bitmap
+  mode, wireframe or flat-shaded. Fixed-point 3D rotation, double-buffered raster-synced
+  redraw, direct keyboard-matrix polling for live +/- turbo control and
+  '1'/'2' render-mode switching (flat shading needs >=10MHz turbo) --
+  meant to make the FPS cost of per-pixel shading directly visible
+  against the wireframe baseline.
 
 See the comment header of `src/main.c` on each branch for how that
 particular demo works.
