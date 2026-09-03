@@ -297,3 +297,48 @@ window to actually be visible and not obscured by something else
 odd-looking screenshot, verify the emulator process is still what you
 think it is (`pgrep -af x64sc`) before concluding anything about
 program state.
+
+## A "correct" algorithmic optimization that measured as a wash
+
+`light_faces()` (wireframe-cube) originally rotated all 6 cube face
+normals independently: `for (f = 0; f < 6; f++) rotate_vec(face_normals[f], ...)`,
+6 calls to a 6-multiply helper, then a 3-multiply dot product per
+face — 54 multiplies/frame on paper. Since every cube face's normal
+is exactly one object-space axis (see `cube_faces[]`'s comment) and
+opposite faces are exact negations, only 3 axes actually need
+rotating; the other 3 faces' dot products are just sign flips of
+those. Rewriting it that way (3 `rotate_vec()` calls instead of 6, 3
+dot products instead of 6) is real, straightforward algebra — and
+looked like it should roughly halve the multiply count.
+
+**Measured effect on frame cost: statistically indistinguishable.**
+Differential cycle profiling (see the STOPWATCH-bracketing technique
+above) before/after, at three identical rotation angles: deltas of
+-19,658 / +2 / -19,649 cycles against a baseline around 1.0-1.1M
+cycles — noise-level, and the two nonzero ones are suspiciously close
+to exactly one PAL frame (19,656 cycles). Two things going on:
+
+1. **The compiler had already found most of it.** `light_faces()` is
+   small enough to get fully inlined into `main()` at `-Os`; disassembly
+   showed the *old* per-face loop compiled down to only 9 static
+   multiply call sites, not 6x6=36 — `-Os` was already constant-folding
+   away several `0 * x` terms from `face_normals[]`'s zero components
+   (and from `light_dir[]`'s own zero Z component) despite `f` being a
+   runtime loop variable. The rewrite got that count to 6 sites — a
+   real ~33% reduction in *instructions*, just starting from a much
+   smaller base than a naive "36 vs 18" estimate assumes.
+2. **The measurement itself is frame-quantized.** `main()`'s loop can
+   only flip buffers once per raster-synced PAL frame (`wait_raster()`),
+   so a dd00-to-dd00 gap measures compute cost *rounded up to the next
+   19,656-cycle boundary*, not the raw number. A small, real saving
+   only shows up in this measurement when it happens to push the total
+   below a frame-boundary it would otherwise have crossed — otherwise
+   it's invisible no matter how real it is.
+
+Net lesson: a change can be simultaneously *correct*, *measurably
+smaller* (fewer instructions, verified in the disassembly), and *have
+no visible effect on the number that actually matters* (frame rate),
+because it wasn't optimizing the dominant cost (`draw_faces_flat()`'s
+per-pixel fill, ~3x larger than `light_faces()` here) — reasoning about
+instruction counts on paper predicts direction, not magnitude, and
+never end-to-end effect; only measuring the actual bottleneck does.

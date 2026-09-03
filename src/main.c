@@ -269,22 +269,21 @@ static const uint8_t cube_faces[6][4] = {
 // needs to read it per face too.
 static uint8_t face_pixel_code[6];
 
-// Face normals in object space, in cube_faces[]'s exact order (see
-// that array's comment) -- each is the face's un-rotated outward
-// normal, scaled to NORMAL_SCALE rather than a true unit vector, same
-// reasoning as sin_table's fixed-point scale: no hardware divide on a
-// 6502, so normalizing to a fractional length isn't worth doing at
-// all when only the *sign* of a dot product against light_dir[] is
-// ever used (see light_faces()).
+// Scale every cube face's normal is expressed at (see light_faces()):
+// not a true unit vector, same reasoning as sin_table's fixed-point
+// scale -- no hardware divide on a 6502, so normalizing to a
+// fractional length isn't worth doing at all when only the *sign* of
+// a dot product against light_dir[] is ever used.
+//
+// No face_normals[] table: every cube face's un-rotated normal is
+// already exactly +X, -X, +Y, -Y, +Z or -Z (axis-aligned, see
+// cube_faces[]'s comment), so rotating all 6 individually would
+// rotate the same 3 directions twice each, just negated. light_faces()
+// instead rotates the 3 object-space axes once ("right"/"up"/
+// "forward") and gets each face's normal -- and each opposite face's,
+// for free via a sign flip -- from those, half the rotate_vec() calls
+// and their software multiplications a naive 6-normal version needs.
 #define NORMAL_SCALE 127
-static const int16_t face_normals[6][3] = {
-    {0, 0, -NORMAL_SCALE}, // z = -CUBE_SIZE
-    {0, 0, NORMAL_SCALE},  // z = +CUBE_SIZE
-    {0, -NORMAL_SCALE, 0}, // y = -CUBE_SIZE
-    {0, NORMAL_SCALE, 0},  // y = +CUBE_SIZE
-    {-NORMAL_SCALE, 0, 0}, // x = -CUBE_SIZE
-    {NORMAL_SCALE, 0, 0},  // x = +CUBE_SIZE
-};
 
 // Fixed light direction (points *toward* the light source, standard
 // Lambertian convention: a face is lit when its normal has a positive
@@ -991,28 +990,59 @@ static void rotate_and_project(uint8_t angle_x, uint8_t angle_y) {
   }
 }
 
-// Fills in face_pixel_code[] for this frame: rotates each face's
-// object-space normal (face_normals[]) by the same (angle_x, angle_y)
-// rotate_and_project() was just called with, then picks MC_FG (lit,
+// Fills in face_pixel_code[] for this frame. Picks MC_FG (lit,
 // FLAT_FACE_COLOR_A) over MC_FACE_B (unlit, FLAT_FACE_COLOR_B) by the
-// sign of its dot product against the fixed light_dir[] -- see
-// light_dir[]'s comment for why that sign alone, with no magnitude/
-// normalization, is enough here. Runs for all 6 faces regardless of
-// visibility; face_visible() alone decides what actually gets drawn,
-// so duplicating that check here would be wasted work, not extra
-// correctness.
+// sign of a face's rotated normal dotted with the fixed light_dir[]
+// -- see light_dir[]'s comment for why that sign alone, with no
+// magnitude/normalization, is enough here.
+//
+// Only 3 calls to rotate_vec(), not 6: every cube face's un-rotated
+// normal is exactly one of the object-space axes +X/-X/+Y/-Y/+Z/-Z
+// (see cube_faces[]'s comment), so rotating the 3 positive axes once
+// each ("right"/"up"/"forward") already gives every face's rotated
+// normal -- a negative-axis face's is just the negated vector, and
+// since dot(-n, light) == -dot(n, light), its dot product is just the
+// sign-flipped version of the positive axis's, needing no separate
+// rotation or multiplication at all. Halves the *source-level* call
+// count (6 rotate_vec() calls -> 3, 6 dot products -> 3) -- but
+// measured against the previous per-face version, the effect on
+// actual frame cost was within measurement noise, not the expected
+// ~2x: -Os had already constant-folded most of the old loop's
+// zero-component multiplies away, and light_faces() is a small enough
+// slice of total flat-mode cost (draw_faces_flat() dominates, see
+// IMPLEMENTATION_PLAN.md) that the remaining real saving rarely
+// crosses a raster-frame rounding boundary. See
+// docs/development-notes.md ("A 'correct' algorithmic optimization
+// that measured as a wash") for the full measurement -- kept anyway
+// for being simpler and doing less real work, not for a speed claim
+// this comment can't back up.
 static void light_faces(uint8_t angle_x, uint8_t angle_y) {
   int16_t sx = SIN(angle_x), cx = COS(angle_x);
   int16_t sy = SIN(angle_y), cy = COS(angle_y);
 
-  for (uint8_t f = 0; f < 6; f++) {
-    int16_t nx, ny, nz;
-    rotate_vec(face_normals[f][0], face_normals[f][1], face_normals[f][2],
-               sx, cx, sy, cy, &nx, &ny, &nz);
-    int32_t dot =
-        (int32_t)nx * light_dir[0] + (int32_t)ny * light_dir[1] + (int32_t)nz * light_dir[2];
-    face_pixel_code[f] = (dot > 0) ? MC_FG : MC_FACE_B;
-  }
+  int16_t rx, ry, rz; // rotated +X axis ("right")
+  int16_t ux, uy, uz; // rotated +Y axis ("up")
+  int16_t fx, fy, fz; // rotated +Z axis ("forward")
+  rotate_vec(NORMAL_SCALE, 0, 0, sx, cx, sy, cy, &rx, &ry, &rz);
+  rotate_vec(0, NORMAL_SCALE, 0, sx, cx, sy, cy, &ux, &uy, &uz);
+  rotate_vec(0, 0, NORMAL_SCALE, sx, cx, sy, cy, &fx, &fy, &fz);
+
+  int32_t dot_right =
+      (int32_t)rx * light_dir[0] + (int32_t)ry * light_dir[1] + (int32_t)rz * light_dir[2];
+  int32_t dot_up =
+      (int32_t)ux * light_dir[0] + (int32_t)uy * light_dir[1] + (int32_t)uz * light_dir[2];
+  int32_t dot_fwd =
+      (int32_t)fx * light_dir[0] + (int32_t)fy * light_dir[1] + (int32_t)fz * light_dir[2];
+
+  // cube_faces[] order: 0/1 = z-/z+, 2/3 = y-/y+, 4/5 = x-/x+ (see its
+  // comment) -- each pair's dot products are the same value, sign
+  // flipped, per the comment above.
+  face_pixel_code[0] = (dot_fwd < 0) ? MC_FG : MC_FACE_B;
+  face_pixel_code[1] = (dot_fwd > 0) ? MC_FG : MC_FACE_B;
+  face_pixel_code[2] = (dot_up < 0) ? MC_FG : MC_FACE_B;
+  face_pixel_code[3] = (dot_up > 0) ? MC_FG : MC_FACE_B;
+  face_pixel_code[4] = (dot_right < 0) ? MC_FG : MC_FACE_B;
+  face_pixel_code[5] = (dot_right > 0) ? MC_FG : MC_FACE_B;
 }
 
 int main(void) {
