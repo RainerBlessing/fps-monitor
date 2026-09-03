@@ -118,7 +118,7 @@ def find_irq_exit_address(irq_entry):
     raise HarnessError("could not find 'jmp $ea81' in irq_handler disassembly")
 
 
-def generate_vmon(irq_entry, irq_exit, render_mode_addr):
+def generate_vmon(irq_entry, irq_exit, render_mode_addr, face_pixel_code_addr):
     dumps = {
         "frame1_screen": BUILD_DIR / "dump_frame1_screen.bin",
         "frame1_bitmap": BUILD_DIR / "dump_frame1_bitmap.bin",
@@ -129,7 +129,14 @@ def generate_vmon(irq_entry, irq_exit, render_mode_addr):
         "flat_a_bitmap": BUILD_DIR / "dump_flat_a_bitmap.bin",
         "flat_b_screen": BUILD_DIR / "dump_flat_b_screen.bin",
         "flat_b_bitmap": BUILD_DIR / "dump_flat_b_bitmap.bin",
+        "face_codes_early": BUILD_DIR / "dump_face_codes_early.bin",
+        "face_codes_later": BUILD_DIR / "dump_face_codes_later.bin",
     }
+    face_pixel_code_end = face_pixel_code_addr + 5  # 6-byte array
+    # Number of extra dd00-triggered frames to let pass before
+    # re-sampling face_pixel_code[] -- see the comment at that section
+    # below for why this specific number and mechanism.
+    extra_goto_frames = "\n".join(["goto"] * 45)
     script = f"""\
 warp on
 
@@ -142,7 +149,16 @@ watch store d011 d011 if A & 32 == 32
 goto
 bsave "{dumps['frame1_screen']}" 0 {BUF_A_SCREEN[0]:x} {BUF_A_SCREEN[1]:x}
 bsave "{dumps['frame1_bitmap']}" 0 {BUF_A_BITMAP[0]:x} {BUF_A_BITMAP[1]:x}
-delete 1
+; Bare `delete` (no checkpoint number): VICE reuses/renumbers
+; checkpoint IDs as watches are created and deleted, so a hardcoded
+; number here (e.g. "delete 1") silently targets the wrong checkpoint
+; the moment an earlier watch in this script changes -- confirmed via
+; a `break` checkpoint listing showing a supposedly-deleted watch
+; still armed, which then intercepted a *later* section's `goto` and
+; produced a wrong (but not obviously wrong-looking) result. `delete`
+; with no argument removes every checkpoint unconditionally, so it's
+; correct regardless of numbering.
+delete
 
 ; --- Capture a few consecutive VIC-bank flips (CIA2.pra writes) from
 ; the main loop, to check they actually alternate.
@@ -153,7 +169,7 @@ goto
 bsave "{dumps['flip2']}" 0 dd00 dd00
 goto
 bsave "{dumps['flip3']}" 0 dd00 dd00
-delete 2
+delete
 
 ; --- Force flat-shading mode without simulating a real keypress.
 ; poll_mode_keys() only ever *reads* CIA1 and writes render_mode on a
@@ -179,7 +195,32 @@ bsave "{dumps['flat_a_screen']}" 0 {BUF_A_SCREEN[0]:x} {BUF_A_SCREEN[1]:x}
 bsave "{dumps['flat_a_bitmap']}" 0 {BUF_A_BITMAP[0]:x} {BUF_A_BITMAP[1]:x}
 bsave "{dumps['flat_b_screen']}" 0 {BUF_B_SCREEN[0]:x} {BUF_B_SCREEN[1]:x}
 bsave "{dumps['flat_b_bitmap']}" 0 {BUF_B_BITMAP[0]:x} {BUF_B_BITMAP[1]:x}
-delete 3
+
+bsave "{dumps['face_codes_early']}" 0 {face_pixel_code_addr:x} {face_pixel_code_end:x}
+
+; --- Let 45 more dd00-triggered frames pass, then re-sample
+; face_pixel_code[], to confirm a face's fill code actually responds
+; to rotation instead of being fixed -- Stage 1 of
+; IMPLEMENTATION_PLAN.md replaced a static alternating pattern with
+; this, so a regression back to "static" would otherwise be silent.
+; 45, not some smaller number: a from-scratch Python model of
+; light_faces() (mirroring rotate_vec()'s exact fixed-point math and
+; the sin_table) found this light_dir[]/face_normals[] combination has
+; a worst-case run of 42 consecutive frames where no face's lit/unlit
+; sign changes, regardless of starting angle -- so anything less than
+; 43 risks a false failure here, not a real bug. (An earlier version
+; of this wait used a `second_flag` tick -- main.c's ~1-per-second
+; flag -- instead of 45 individual dd00 stops, since one round-trip
+; should be far cheaper than 45. It was abandoned: face_pixel_code[]
+; (and proj_x[], and dd00 itself) measurably stopped advancing for the
+; ~50-frame span that watch was armed, for reasons that didn't resolve
+; under investigation -- possibly a VICE monitor quirk with zero-page
+; watchpoints under warp, not chased further. This dd00-based version
+; is slower but has been directly verified frame-by-frame to track
+; real rotation correctly.)
+{extra_goto_frames}
+bsave "{dumps['face_codes_later']}" 0 {face_pixel_code_addr:x} {face_pixel_code_end:x}
+delete
 
 ; --- Bracket one raster-IRQ handler invocation to measure its cost in
 ; real cycles via the monitor's STOPWATCH counter.
@@ -212,7 +253,7 @@ def run_vice():
         ],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=240,
     )
     return result.stdout
 
@@ -278,7 +319,8 @@ def run_harness():
     irq_entry = find_symbol("irq_handler")
     irq_exit = find_irq_exit_address(irq_entry)
     render_mode_addr = find_symbol("render_mode")
-    dumps = generate_vmon(irq_entry, irq_exit, render_mode_addr)
+    face_pixel_code_addr = find_symbol("face_pixel_code")
+    dumps = generate_vmon(irq_entry, irq_exit, render_mode_addr, face_pixel_code_addr)
     transcript = run_vice()
     segments = split_command_segments(transcript)
 
@@ -309,6 +351,8 @@ def run_harness():
         "flat_a_bitmap": dumps["flat_a_bitmap"].read_bytes(),
         "flat_b_screen": dumps["flat_b_screen"].read_bytes(),
         "flat_b_bitmap": dumps["flat_b_bitmap"].read_bytes(),
+        "face_codes_early": dumps["face_codes_early"].read_bytes(),
+        "face_codes_later": dumps["face_codes_later"].read_bytes(),
         "transcript": transcript,
     }
 

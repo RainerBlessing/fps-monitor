@@ -112,10 +112,12 @@ def multicolor_codes(bitmap_bytes):
 
 
 class FlatShadingTests(unittest.TestCase):
-    # (FLAT_FACE_COLOR_A << 4) | FLAT_FACE_COLOR_B in src/main.c -- both
-    # currently COLOR_BLUE (0x6), per "alle Wuerfel Flaechen dunkelblau
-    # faerben". Update this alongside those #defines if that changes.
-    FLAT_SCREEN_BYTE = 0x66
+    # (FLAT_FACE_COLOR_A << 4) | FLAT_FACE_COLOR_B in src/main.c --
+    # COLOR_LIGHTBLUE (0xE, lit faces) / COLOR_BLUE (0x6, unlit faces)
+    # since light_faces() started choosing a face's fill code from
+    # real per-face lighting (Stage 1 of IMPLEMENTATION_PLAN.md).
+    # Update this alongside those #defines if that changes.
+    FLAT_SCREEN_BYTE = 0xE6
 
     # render_mode is forced to MODE_FLAT via a direct memory poke (see
     # vice_harness.generate_vmon), not a simulated '1'/'2' keypress --
@@ -156,12 +158,10 @@ class FlatShadingTests(unittest.TestCase):
 
     def test_bitmap_uses_both_fill_codes(self):
         """Both MC_FG and MC_FACE_B pixel codes must appear -- confirms
-        fill_face() still alternates face_pixel_code[] per face rather
-        than collapsing to a single code (would be invisible by eye
-        now that both codes render the same color, see
-        FLAT_SCREEN_BYTE's comment -- exactly the kind of silent
-        regression an automated check catches that a screenshot
-        wouldn't)."""
+        light_faces() is actually picking both the lit and unlit code
+        across the visible faces, not collapsing every face to one
+        code (e.g. a light_dir[]/sign bug that reads as "lit" for
+        everything)."""
         for buf in ("flat_a_bitmap", "flat_b_bitmap"):
             with self.subTest(buf=buf):
                 codes = multicolor_codes(RESULT[buf])
@@ -177,6 +177,24 @@ class FlatShadingTests(unittest.TestCase):
             with self.subTest(buf=buf):
                 codes = multicolor_codes(RESULT[buf])
                 self.assertIn(3, codes, f"{buf} has no MC_OUTLINE (11) pixels")
+
+    def test_face_lighting_changes_with_rotation(self):
+        """face_pixel_code[] must differ once the cube has rotated
+        meaningfully further (see vice_harness.generate_vmon's
+        face_codes_early/face_codes_later sampling, 45 frames apart --
+        comfortably past the 42-frame worst-case run this exact
+        light_dir[]/face_normals[] combination can have with no sign
+        change at all) -- the whole point of Stage 1 of
+        IMPLEMENTATION_PLAN.md was to replace a static per-face pattern
+        with real per-face lighting that responds to orientation, not
+        just a one-time computation that happens to look plausible in
+        a single frame."""
+        self.assertNotEqual(
+            RESULT["face_codes_early"],
+            RESULT["face_codes_later"],
+            "face_pixel_code[] is identical 45 frames apart -- lighting "
+            "does not appear to respond to rotation",
+        )
 
 
 if __name__ == "__main__":

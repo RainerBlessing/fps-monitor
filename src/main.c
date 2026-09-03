@@ -13,12 +13,12 @@
 // Two render modes, switched live with the '1'/'2' keys (see
 // poll_mode_keys()):
 //   '1' -- wireframe (the original mode: 12 edges, Bresenham lines)
-//   '2' -- flat shading: each visible face solid-filled (currently
-//          all one color, FLAT_FACE_COLOR_A/B -- see face_pixel_code[]
-//          to bring back the alternating light/dark look this started
-//          with) with a black outline (see draw_faces_flat()); needs
-//          real turbo hardware, and raises the turbo speed to >=10MHz
-//          first if it isn't already (see poll_mode_keys())
+//   '2' -- flat shading: each visible face solid-filled, lit or unlit
+//          (FLAT_FACE_COLOR_A/B) by real per-face lighting against a
+//          fixed light source (see light_faces()), with a black
+//          outline (see draw_faces_flat()); needs real turbo
+//          hardware, and raises the turbo speed to >=10MHz first if
+//          it isn't already (see poll_mode_keys())
 // The point is to make the FPS cost of the (much more expensive,
 // per-pixel) shaded fill directly visible against the wireframe
 // baseline at the same turbo speed.
@@ -238,12 +238,9 @@ static const uint8_t cube_faces[6][4] = {
 #define SCREEN_BG_COLOR COLOR_WHITE          // code 00, screen-wide (VIC.bgcolor0)
 #define WIREFRAME_LINE_COLOR COLOR_BLACK     // wireframe's code 01; flat mode's
                                               // outline, code 11 (color RAM)
-#define FLAT_FACE_COLOR_A COLOR_BLUE         // flat mode's code 01
-#define FLAT_FACE_COLOR_B COLOR_BLUE         // flat mode's code 10 -- same as
-                                              // FLAT_FACE_COLOR_A: all faces dark
-                                              // blue, not alternating (see
-                                              // face_pixel_code[] to change that
-                                              // back to a two-tone look)
+#define FLAT_FACE_COLOR_A COLOR_LIGHTBLUE    // flat mode's code 01: lit faces
+                                              // (see light_faces())
+#define FLAT_FACE_COLOR_B COLOR_BLUE         // flat mode's code 10: unlit faces
 
 // The uniform screen-RAM byte a buffer's 1000 cells all get set to,
 // picked by render_mode and applied only once per mode transition (see
@@ -263,15 +260,45 @@ static const uint8_t cube_faces[6][4] = {
 #define FLAT_SCREEN_COLOR ((FLAT_FACE_COLOR_A << 4) | FLAT_FACE_COLOR_B)
 
 // Which of the two flat-shading pixel codes (MC_FG or MC_FACE_B) each
-// physical face fills with. Each face keeps one fixed code -- and so
-// one fixed color, see FLAT_SCREEN_COLOR -- for its whole lifetime;
-// opposite faces (index pairs 0/1, 2/3, 4/5 in cube_faces[]) are never
-// visible at the same time, so alternating by index gives a varied,
-// stable-per-face "colored cube" look as it turns, with no actual
-// lighting math needed.
-static const uint8_t face_pixel_code[6] = {
-    MC_FG, MC_FACE_B, MC_FG, MC_FACE_B, MC_FG, MC_FACE_B,
+// physical face fills with -- so which of the two fixed colors
+// (FLAT_SCREEN_COLOR) it shows. Recomputed every frame by
+// light_faces() from real per-face lighting, not a fixed pattern: a
+// face's code can change as the cube rotates and its orientation
+// relative to light_dir[] changes. Declared here (not local to
+// light_faces()) because fill_face() (called from draw_faces_flat())
+// needs to read it per face too.
+static uint8_t face_pixel_code[6];
+
+// Face normals in object space, in cube_faces[]'s exact order (see
+// that array's comment) -- each is the face's un-rotated outward
+// normal, scaled to NORMAL_SCALE rather than a true unit vector, same
+// reasoning as sin_table's fixed-point scale: no hardware divide on a
+// 6502, so normalizing to a fractional length isn't worth doing at
+// all when only the *sign* of a dot product against light_dir[] is
+// ever used (see light_faces()).
+#define NORMAL_SCALE 127
+static const int16_t face_normals[6][3] = {
+    {0, 0, -NORMAL_SCALE}, // z = -CUBE_SIZE
+    {0, 0, NORMAL_SCALE},  // z = +CUBE_SIZE
+    {0, -NORMAL_SCALE, 0}, // y = -CUBE_SIZE
+    {0, NORMAL_SCALE, 0},  // y = +CUBE_SIZE
+    {-NORMAL_SCALE, 0, 0}, // x = -CUBE_SIZE
+    {NORMAL_SCALE, 0, 0},  // x = +CUBE_SIZE
 };
+
+// Fixed light direction (points *toward* the light source, standard
+// Lambertian convention: a face is lit when its normal has a positive
+// component along this vector -- see light_faces()). Never rotated,
+// unlike face_normals[] -- effectively a lamp fixed in the room while
+// the cube spins in front of it, which is what makes a face's
+// lit/unlit state actually change as it turns instead of being a
+// static per-face pattern. No Z component: face_visible() already
+// guarantees every *visible* face's rotated normal has a positive Z
+// (faces the viewer, see its comment), so a nonzero light_dir Z would
+// bias every visible face toward "lit" regardless of which way it's
+// turned and wash out the left/right, up/down variation this is
+// meant to show.
+static const int16_t light_dir[3] = {-90, 60, 0};
 
 static int16_t proj_x[8], proj_y[8];
 
@@ -926,6 +953,28 @@ static void draw_faces_flat(void) {
   }
 }
 
+// Rotates one 3D vector around Y, then around X, by the angles whose
+// sin/cos the caller already looked up. Shared by rotate_and_project()
+// (cube vertices) and light_faces() (face normals) so both rotate by
+// exactly the same math -- a second hand-copied version could too
+// easily drift out of sync with this one after an edit to either.
+//
+// sin/cos are scaled by ~127, so every product needs rescaling back
+// down afterwards -- done with a >>7 (divide by 128) instead of an
+// exact /127: a 6502 has no hardware division, so a shift is far
+// cheaper than a division routine, and the resulting ~0.8% scale
+// error is invisible on a wireframe cube (or a lit one).
+static void rotate_vec(int16_t x, int16_t y, int16_t z, int16_t sx,
+                        int16_t cx, int16_t sy, int16_t cy, int16_t *out_x,
+                        int16_t *out_y, int16_t *out_z) {
+  int16_t x1 = (int16_t)(x * cy - z * sy) >> 7;
+  int16_t z1 = (int16_t)(x * sy + z * cy) >> 7;
+  int16_t y2 = (int16_t)(y * cx - z1 * sx) >> 7;
+  *out_x = x1;
+  *out_y = y2;
+  *out_z = z1;
+}
+
 // Rotates the cube by (angle_y, angle_x) and projects it orthographically
 // (no perspective divide -- cheap on a 6502, and still reads as a
 // convincingly rotating cube) onto the 320x200 bitmap, centered.
@@ -934,22 +983,35 @@ static void rotate_and_project(uint8_t angle_x, uint8_t angle_y) {
   int16_t sy = SIN(angle_y), cy = COS(angle_y);
 
   for (uint8_t i = 0; i < 8; i++) {
-    int16_t x = cube_verts[i][0];
-    int16_t y = cube_verts[i][1];
-    int16_t z = cube_verts[i][2];
-
-    // Rotate around Y, then around X. sin/cos are scaled by ~127, so
-    // every product needs rescaling back down afterwards -- done with
-    // a >>7 (divide by 128) instead of an exact /127: a 6502 has no
-    // hardware division, so a shift is far cheaper than a division
-    // routine, and the resulting ~0.8% scale error is invisible on a
-    // wireframe cube.
-    int16_t x1 = (int16_t)(x * cy - z * sy) >> 7;
-    int16_t z1 = (int16_t)(x * sy + z * cy) >> 7;
-    int16_t y2 = (int16_t)(y * cx - z1 * sx) >> 7;
-
+    int16_t x1, y2, z1;
+    rotate_vec(cube_verts[i][0], cube_verts[i][1], cube_verts[i][2], sx, cx,
+               sy, cy, &x1, &y2, &z1);
     proj_x[i] = 160 + x1;
     proj_y[i] = 100 - y2; // screen Y grows downward
+  }
+}
+
+// Fills in face_pixel_code[] for this frame: rotates each face's
+// object-space normal (face_normals[]) by the same (angle_x, angle_y)
+// rotate_and_project() was just called with, then picks MC_FG (lit,
+// FLAT_FACE_COLOR_A) over MC_FACE_B (unlit, FLAT_FACE_COLOR_B) by the
+// sign of its dot product against the fixed light_dir[] -- see
+// light_dir[]'s comment for why that sign alone, with no magnitude/
+// normalization, is enough here. Runs for all 6 faces regardless of
+// visibility; face_visible() alone decides what actually gets drawn,
+// so duplicating that check here would be wasted work, not extra
+// correctness.
+static void light_faces(uint8_t angle_x, uint8_t angle_y) {
+  int16_t sx = SIN(angle_x), cx = COS(angle_x);
+  int16_t sy = SIN(angle_y), cy = COS(angle_y);
+
+  for (uint8_t f = 0; f < 6; f++) {
+    int16_t nx, ny, nz;
+    rotate_vec(face_normals[f][0], face_normals[f][1], face_normals[f][2],
+               sx, cx, sy, cy, &nx, &ny, &nz);
+    int32_t dot =
+        (int32_t)nx * light_dir[0] + (int32_t)ny * light_dir[1] + (int32_t)nz * light_dir[2];
+    face_pixel_code[f] = (dot > 0) ? MC_FG : MC_FACE_B;
   }
 }
 
@@ -1002,6 +1064,7 @@ int main(void) {
       buf_mode[next_buf] = render_mode;
     }
     if (render_mode == MODE_FLAT) {
+      light_faces(angle_x, angle_y);
       draw_faces_flat();
     } else {
       draw_cube(proj_x, proj_y);
