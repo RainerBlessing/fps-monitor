@@ -342,3 +342,43 @@ because it wasn't optimizing the dominant cost (`draw_faces_flat()`'s
 per-pixel fill, ~3x larger than `light_faces()` here) — reasoning about
 instruction counts on paper predicts direction, not magnitude, and
 never end-to-end effect; only measuring the actual bottleneck does.
+
+## ...and the same technique aimed at the actual bottleneck
+
+Directly follows from the section above: `draw_faces_flat()`
+(specifically `fill_row()`, the scanline span-fill) *was* the
+identified dominant cost (~2.8-3.1M cycles/frame, ~90% of flat mode's
+total). It did a masked read-mask-or-store (`MC_WRITE()`) per
+multicolor pixel, 4 of which share a byte -- so a wide fill touched
+the same byte up to 4 times when 1 plain store would do. Rewrote
+`fill_row()` to detect, per scanline, which of the (up to 3) bytes a
+span touches are covered *entirely*, and `STA` a precomputed 4-pixel
+byte (`mc_fill_byte[code]`, just `code * 0x55`) into those directly;
+only the at-most-two partial bytes at the span's own edges still need
+the masked per-pixel path. Verified equivalent to the old byte-for-byte
+output across 840 (start, end, code) combinations in a from-scratch
+Python model before ever touching real hardware timing.
+
+**Measured effect: `draw_faces_flat()` cost dropped ~50-53%** across
+the same three rotation angles (2,810,806 → 1,316,947; 3,105,646 →
+1,493,851; 2,909,091 → 1,434,893 cycles) -- consistent, not
+boundary-luck like the `light_faces()` case. Flat mode's *total*
+frame cost dropped ~45-48% with it (roughly halved), which at 48 MHz
+turbo (943,488 cycles/PAL-frame-duration) drops the frame budget from
+needing 3-4 PAL-frame-durations per drawn frame to needing 2 --
+predicting a jump from ~12.5-16.7 FPS to ~25 FPS, matching what
+`fill_row()`'s dominance in the original profile (§ STOPWATCH) said
+to expect.
+
+The `light_faces()` isolated-cost figure moved too in this same
+measurement round (~1.0-1.1M before, ~180-235K after) despite that
+function not being touched -- a reminder that the differential
+(remove-a-call, recompile, remeasure) technique's own caveat from the
+section above (recompiling shifts addresses, which can shift
+unrelated code across 6502 page boundaries) is not just a theoretical
+footnote; it moved a supposedly-isolated number by nearly 5x here.
+The *combined* `flat_full` figure and the *direct*
+`flat_full - flat_no_draw` delta are the numbers actually trusted
+above, precisely because both are corroborated by 3 independent
+rotation-angle samples pointing the same way -- an individual
+variant's absolute value, in isolation, is not.

@@ -201,6 +201,16 @@ static const uint8_t mc_shift[4] = {6, 4, 2, 0};
 #define MC_WRITE(off, pos, code) \
   (back_bitmap[off] = (back_bitmap[off] & mc_clear_mask[pos]) | ((code) << mc_shift[pos]))
 
+// A byte with pixel code `code` repeated in all 4 positions -- what a
+// masked MC_WRITE() converges to after doing all 4 of a byte's pixels
+// one at a time. fill_row() uses this to skip straight to a single
+// plain store for any byte a fill span covers *entirely*, instead of
+// 4 read-mask-or-store cycles for identical pixels. Indexed the same
+// way mc_clear_mask[]/mc_shift[] are (by pixel code 0-3); values are
+// just code*0x55 (0x55 = 0b01010101), but a table avoids a multiply
+// for what's otherwise this file's single hottest loop.
+static const uint8_t mc_fill_byte[4] = {0x00, 0x55, 0xAA, 0xFF};
+
 // Cube vertices, centered on the origin.
 #define CUBE_SIZE 55
 static const int16_t cube_verts[8][3] = {
@@ -834,15 +844,69 @@ static void edge_scan(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
 // x0/x1 stay in the same logical 0-319 space as everywhere else in
 // this file; only this loop converts to multicolor's halved
 // pixel-column space right before writing, same as plot_set().
+//
+// Byte-batched, not a plain per-pixel MC_WRITE() loop: measured as
+// this file's single largest cost (see docs/development-notes.md and
+// IMPLEMENTATION_PLAN.md) -- a face several cells wide did 4 masked
+// read-mask-or-store cycles per byte even though 3 of those pixels
+// usually end up needing the exact same code as their neighbors. Any
+// byte a span covers *entirely* gets one plain store of a
+// precomputed 4-pixel byte (mc_fill_byte[]) instead; only the (at
+// most two) partial bytes at the span's own left/right edges still
+// need the masked per-pixel write, same as before.
 static void fill_row(int16_t y, int16_t x0, int16_t x1, uint8_t code) {
   uint8_t mc_x0 = (uint8_t)(x0 >> 1);
   uint8_t mc_x1 = (uint8_t)(x1 >> 1);
   uint16_t row_off = row_offset[(uint8_t)(y >> 3)];
   uint8_t bit_row = (uint8_t)(y & 7);
-  for (uint8_t mc_x = mc_x0; mc_x <= mc_x1; mc_x++) {
-    uint16_t off = row_off + (uint16_t)(mc_x >> 2) * 8 + bit_row;
-    uint8_t pos = mc_x & 3;
-    MC_WRITE(off, pos, code);
+  uint8_t fill_byte = mc_fill_byte[code];
+
+  uint8_t byte0 = mc_x0 >> 2;
+  uint8_t byte1 = mc_x1 >> 2;
+  uint8_t pos0 = mc_x0 & 3;
+  uint8_t pos1 = mc_x1 & 3;
+
+  if (byte0 == byte1) {
+    // Whole span fits in one byte -- still just the two edges, but
+    // they're the same byte, so handle it as its own case rather than
+    // let the general path below try to treat one byte as both a
+    // "leading" and a "trailing" partial write.
+    uint16_t off = row_off + (uint16_t)byte0 * 8 + bit_row;
+    if (pos0 == 0 && pos1 == 3) {
+      back_bitmap[off] = fill_byte;
+    } else {
+      for (uint8_t p = pos0; p <= pos1; p++) {
+        MC_WRITE(off, p, code);
+      }
+    }
+    return;
+  }
+
+  // Leading byte: a plain store if the span starts exactly on a byte
+  // boundary (all 4 pixels are this span's), otherwise a masked write
+  // per pixel from pos0 through the byte's last pixel.
+  uint16_t off0 = row_off + (uint16_t)byte0 * 8 + bit_row;
+  if (pos0 == 0) {
+    back_bitmap[off0] = fill_byte;
+  } else {
+    for (uint8_t p = pos0; p <= 3; p++) {
+      MC_WRITE(off0, p, code);
+    }
+  }
+
+  // Every byte strictly between the two edges is entirely this span's.
+  for (uint8_t b = byte0 + 1; b < byte1; b++) {
+    back_bitmap[row_off + (uint16_t)b * 8 + bit_row] = fill_byte;
+  }
+
+  // Trailing byte: same idea as the leading one, mirrored.
+  uint16_t off1 = row_off + (uint16_t)byte1 * 8 + bit_row;
+  if (pos1 == 3) {
+    back_bitmap[off1] = fill_byte;
+  } else {
+    for (uint8_t p = 0; p <= pos1; p++) {
+      MC_WRITE(off1, p, code);
+    }
   }
 }
 
