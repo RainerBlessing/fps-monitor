@@ -382,3 +382,63 @@ The *combined* `flat_full` figure and the *direct*
 above, precisely because both are corroborated by 3 independent
 rotation-angle samples pointing the same way -- an individual
 variant's absolute value, in isolation, is not.
+
+## Finding the next bottleneck by isolating a single call, again
+
+Same open question the two sections above leave hanging: with
+`fill_row()` roughly halved, what dominates a frame *now*? Built a
+`no_outline` variant (the `outline_edge()` call in
+`draw_faces_flat()`'s second pass commented out, loop shell left
+in place) and compared its dd00-to-dd00 gap against the unmodified
+`full` build, at the same three rotation angles as before:
+
+| warmup (angle) | full      | no_outline | outline cost | outline % of frame |
+|-----------------|-----------|------------|---------------|---------------------|
+| 8               | 1,592,133 | 1,022,115  | 570,018       | 35.8%               |
+| 20              | 1,769,039 | 1,179,365  | 589,674       | 33.3%               |
+| 35              | 1,749,380 | 1,140,043  | 609,337       | 34.8%               |
+
+Tight across all three (33-36%), unlike `light_faces()`'s ~5x swing in
+the previous section -- a real, corroborated share, not
+recompile-address noise. `outline_edge()` is now the largest single
+remaining cost in the frame.
+
+**Why it's expensive**: every edge pixel goes through the general
+`MC_WRITE()` macro -- `(byte & mc_clear_mask[pos]) | (code <<
+mc_shift[pos])`, an AND, a table lookup, an OR, a shift and a store --
+even though `outline_edge()` only ever writes one fixed code,
+`MC_OUTLINE` (3, both bits of its pixel pair set). Setting a bit pair
+to `11` with a plain OR gives the identical result to the full
+AND-then-OR: forcing bits to 1 doesn't depend on what they were
+before. So the AND/`mc_clear_mask[]` step is provably redundant for
+this one caller and can be dropped -- `back_bitmap[off] |=
+mc_outline_or_mask[pos]`, where `mc_outline_or_mask[]` is just
+`mc_clear_mask[]`'s bitwise complement (equivalently `MC_OUTLINE <<
+mc_shift[pos]`) precomputed per pixel index.
+
+**Measured effect** (before = git HEAD prior to this change, after =
+working tree, same three angles):
+
+| warmup (angle) | before    | after     | delta   | delta % |
+|-----------------|-----------|-----------|---------|---------|
+| 8               | 1,592,133 | 1,356,270 | 235,863 | 14.8%   |
+| 20              | 1,769,032 | 1,513,513 | 255,519 | 14.4%   |
+| 35              | 1,749,381 | 1,474,193 | 275,188 | 15.7%   |
+
+A consistent ~14-16% cut in one full frame's total cost, from
+removing one instruction class (the AND + its table read) out of the
+per-pixel hot loop -- tight across angles again, so trusted the same
+way `fill_row()`'s figure was.
+
+**No FPS change at 48 MHz turbo, and that's expected, not a
+contradiction**: 48x turbo fits 943,488 cycles per real PAL-frame
+duration. Before this change the frame cost (~1.59-1.77M cycles)
+already needed exactly 2 of those durations (→ 25 FPS); after
+(~1.36-1.51M cycles) it still needs 2 -- the saving is real but
+doesn't cross the 2→1 boundary at 943,488 cycles, the same
+frame-quantization effect the `light_faces()` section above
+describes, just landing on the *measured* side (a real, corroborated
+cycle reduction) rather than the *wash* side. It should still lower
+the FPS floor at slower turbo multipliers where the pre-change cost
+was already straddling a frame boundary, and it stacks with whatever
+closes the remaining ~1.4-1.6x gap to the next boundary at 48 MHz.

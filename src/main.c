@@ -211,6 +211,17 @@ static const uint8_t mc_shift[4] = {6, 4, 2, 0};
 // for what's otherwise this file's single hottest loop.
 static const uint8_t mc_fill_byte[4] = {0x00, 0x55, 0xAA, 0xFF};
 
+// Same idea as mc_fill_byte[], one step further: outline_edge() always
+// writes the one fixed code MC_OUTLINE (3, i.e. bit pair 11), never
+// anything else. Setting a bit pair to 11 with an OR alone gives the
+// same result as MC_WRITE's full read-AND-mask-then-OR for that one
+// code, because forcing bits to 1 doesn't care what they were before
+// -- so outline_edge() can skip the AND/mc_clear_mask[] step entirely
+// and just OR this pixel's two bits in. Values are mc_clear_mask[]'s
+// bitwise complement (equivalently MC_OUTLINE << mc_shift[pos]), by
+// pixel index 0-3.
+static const uint8_t mc_outline_or_mask[4] = {0xc0, 0x30, 0x0c, 0x03};
+
 // Cube vertices, centered on the origin.
 #define CUBE_SIZE 55
 static const int16_t cube_verts[8][3] = {
@@ -958,6 +969,13 @@ static void fill_face(const uint8_t *idx, uint8_t code) {
 // draw_line()/plot_set(): MC_OUTLINE's color is a fixed constant (see
 // mc_clear_mask's comment), so unlike an earlier version, there's no
 // per-cell screen-RAM bookkeeping to do here either.
+//
+// Writes via mc_outline_or_mask[] (a plain OR), not the general
+// MC_WRITE macro -- see that table's comment for why an AND/mask step
+// isn't needed when the code being written is always MC_OUTLINE.
+// Measured: outline_edge() is ~34% of one full frame's dd00-to-dd00
+// cost at this point (see docs/development-notes.md), the largest
+// remaining single-function share after fill_row()'s byte-batching.
 static void outline_edge(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
   int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
   int16_t dy = (y1 > y0) ? (y0 - y1) : (y1 - y0); // negative abs(dy)
@@ -969,7 +987,7 @@ static void outline_edge(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
     uint8_t mc_x = (uint8_t)(x0 >> 1);
     uint8_t pos = mc_x & 3;
     uint16_t off = row_offset[y0 >> 3] + (uint16_t)(mc_x >> 2) * 8 + (uint8_t)(y0 & 7);
-    MC_WRITE(off, pos, MC_OUTLINE);
+    back_bitmap[off] |= mc_outline_or_mask[pos];
 
     if (x0 == x1 && y0 == y1) {
       break;
