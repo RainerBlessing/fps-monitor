@@ -176,6 +176,12 @@ monitor output silently), and drives execution with breakpoints/
 watchpoints, dumping the exact memory it needs to real files via the
 monitor's `bsave` command. Runs in ~4 seconds, deterministic.
 
+The generic parts of that harness (build/run x64sc headless, parse its
+monitor transcript, a small vmon-script builder) are pulled out into
+`tools/vice_harness_template.py` -- a copy-and-adapt starting point for
+driving a *different* C64/C64U project's headless tests the same way,
+not something this project imports.
+
 ## Real hardware (Ultimate 64 / Ultimate 64 Elite-II)
 
 For the turbo-speed features to do anything real:
