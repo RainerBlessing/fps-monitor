@@ -6,9 +6,13 @@
 // rotates continuously, one rotation step per main-loop pass. Since
 // the loop is NOT vsync-locked, the spin speed directly reflects real
 // CPU throughput -- on a plain C64 it turns at the fixed ~1 MHz rate,
-// on a real Ultimate 64 with turbo active it visibly spins faster.
-// +/- change the turbo speed live (real Ultimate 64 hardware only;
-// see detect_u64_turbo()).
+// on a real Ultimate 64 with turbo active it visibly spins faster. A
+// detected Ultimate 64/Elite-II is bumped to >=10MHz right at startup
+// (see main()/MIN_TURBO_SPEED_INDEX) rather than staying at whatever
+// speed it happened to power on with, so the difference is visible
+// immediately, not only after switching render modes. +/- change the
+// turbo speed live from there (real Ultimate 64 hardware only; see
+// detect_u64_turbo()).
 //
 // Three render modes, switched live with the '1'/'2'/'3' keys (see
 // poll_mode_keys()):
@@ -618,12 +622,13 @@ static void poll_turbo_keys(uint8_t *speed) {
 }
 
 // Speed index whose MHz (see u64_mhz_table) is the lowest one >=10 --
-// the turbo speed flat shading requires. Index 7 -> 10MHz on the U64
-// table this program reads its MHz labels from (see u64_mhz_table's
-// comment on why that stays true, if understated, on an Elite-II too:
-// index 7 there is actually 12MHz, still comfortably over the
-// threshold).
-#define MIN_FLAT_SHADING_SPEED_INDEX 7
+// the turbo speed flat/Gouraud shading require, and what a detected
+// Ultimate 64 is bumped up to at startup (see main()). Index 7 ->
+// 10MHz on the U64 table this program reads its MHz labels from (see
+// u64_mhz_table's comment on why that stays true, if understated, on
+// an Elite-II too: index 7 there is actually 12MHz, still comfortably
+// over the threshold).
+#define MIN_TURBO_SPEED_INDEX 7
 
 // Direct keyboard matrix scan for '1' (wireframe), '2' (flat shading)
 // and '3' (Gouraud dithering, MODE_GOURAUD), same edge-triggered
@@ -646,7 +651,7 @@ static void poll_turbo_keys(uint8_t *speed) {
 // mean anything -- without it there's no faster speed to switch to at
 // all, so '2'/'3' are simply ignored, same as if they hadn't been
 // pressed. With has_turbo, pressing '2' or '3' below
-// MIN_FLAT_SHADING_SPEED_INDEX actively raises *speed (and the live
+// MIN_TURBO_SPEED_INDEX actively raises *speed (and the live
 // U64_SPEED register) up to it instead of just refusing the key --
 // this demo is about comparing render costs at a given speed, not
 // making the user manually hunt for the right speed first. '1' (back
@@ -681,15 +686,15 @@ static void poll_mode_keys(uint8_t *mode, uint8_t has_turbo, uint8_t *speed) {
     *mode = MODE_WIREFRAME;
   }
   if (two_down && !two_was_down && has_turbo) {
-    if (*speed < MIN_FLAT_SHADING_SPEED_INDEX) {
-      *speed = MIN_FLAT_SHADING_SPEED_INDEX;
+    if (*speed < MIN_TURBO_SPEED_INDEX) {
+      *speed = MIN_TURBO_SPEED_INDEX;
       U64_SPEED = *speed;
     }
     *mode = MODE_FLAT;
   }
   if (three_down && !three_was_down && has_turbo) {
-    if (*speed < MIN_FLAT_SHADING_SPEED_INDEX) {
-      *speed = MIN_FLAT_SHADING_SPEED_INDEX;
+    if (*speed < MIN_TURBO_SPEED_INDEX) {
+      *speed = MIN_TURBO_SPEED_INDEX;
       U64_SPEED = *speed;
     }
     *mode = MODE_GOURAUD;
@@ -1375,6 +1380,15 @@ int main(void) {
   uint8_t has_turbo = detect_u64_turbo();
   if (has_turbo) {
     speed = U64_SPEED & 0x0f;
+    // Start at >=10MHz on a detected Ultimate 64/Elite-II, same
+    // "raise, don't lower" rule poll_mode_keys() uses for '2'/'3': if
+    // the U64 was already configured faster than MIN_TURBO_SPEED_INDEX
+    // (e.g. left over from a previous run, or set in the U64 menu),
+    // that's kept rather than reset down to exactly 10MHz.
+    if (speed < MIN_TURBO_SPEED_INDEX) {
+      speed = MIN_TURBO_SPEED_INDEX;
+      U64_SPEED = speed;
+    }
   }
   uint8_t mhz = has_turbo ? u64_mhz_table[speed] : 1;
 
