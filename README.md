@@ -95,10 +95,14 @@ ls ~/.local/share/llvm-mos-sdk/mos-platform/c64/include
 ```
 
 Compile directly with clang (no build system needed for a single
-file):
+file). `-Wl,-L,src` makes the linker prefer this project's own
+`src/link.ld` over the SDK's stock one -- it keeps BSS/data out of
+$4000+, which main.c manually reserves for the VIC-II double buffers,
+turning a future static-memory overflow into a link error instead of
+silent screen-RAM corruption (see src/link.ld's comment):
 
 ```sh
-~/.local/share/llvm-mos-sdk/bin/clang --target=mos-c64 -Os -o out.prg src/main.c
+~/.local/share/llvm-mos-sdk/bin/clang --target=mos-c64 -Os -Wl,-L,src -o out.prg src/main.c
 ```
 
 ### 2. Emulator: VICE

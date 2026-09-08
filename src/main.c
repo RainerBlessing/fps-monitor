@@ -10,7 +10,7 @@
 // +/- change the turbo speed live (real Ultimate 64 hardware only;
 // see detect_u64_turbo()).
 //
-// Two render modes, switched live with the '1'/'2' keys (see
+// Three render modes, switched live with the '1'/'2'/'3' keys (see
 // poll_mode_keys()):
 //   '1' -- wireframe (the original mode: 12 edges, Bresenham lines)
 //   '2' -- flat shading: each visible face solid-filled, lit or unlit
@@ -19,9 +19,16 @@
 //          outline (see draw_faces_flat()); needs real turbo
 //          hardware, and raises the turbo speed to >=10MHz first if
 //          it isn't already (see poll_mode_keys())
-// The point is to make the FPS cost of the (much more expensive,
-// per-pixel) shaded fill directly visible against the wireframe
-// baseline at the same turbo speed.
+//   '3' -- Gouraud (Stage 2 of IMPLEMENTATION_PLAN.md): same two fixed
+//          fill colors as '2', but chosen per pixel instead of per
+//          face, interpolating each face's per-vertex lighting
+//          (light_gouraud_vertices()) across its interior and
+//          ordered-dithering between the two colors near the
+//          light/dark boundary (see gouraud_dither_code()) instead of
+//          one flat per-face cutoff; same turbo requirement as '2'
+// The point is to make the FPS cost of each progressively more
+// expensive, per-pixel technique directly visible against the cheaper
+// ones at the same turbo speed.
 //
 // A small FPS/MHz HUD is drawn directly into the bitmap (top-left
 // corner, using glyphs copied from the character ROM -- bitmap mode
@@ -290,6 +297,14 @@ static const uint8_t cube_faces[6][4] = {
 // needs to read it per face too.
 static uint8_t face_pixel_code[6];
 
+// Per-vertex Lambertian dot product for MODE_GOURAUD, recomputed every
+// frame by light_gouraud_vertices() -- the Stage 2 (IMPLEMENTATION_PLAN.md)
+// analogue of face_pixel_code[], but a continuous per-vertex value
+// instead of a discrete per-face code, meant to be interpolated across
+// a face's interior (see edge_scan_i()/fill_row_gouraud()) rather than
+// looked up once per face.
+static int16_t vertex_dot[8];
+
 // Scale every cube face's normal is expressed at (see light_faces()):
 // not a true unit vector, same reasoning as sin_table's fixed-point
 // scale -- no hardware divide on a 6502, so normalizing to a
@@ -322,11 +337,43 @@ static const int16_t light_dir[3] = {-90, 60, 0};
 
 static int16_t proj_x[8], proj_y[8];
 
-// Per-scanline x-extent accumulator for fill_face(). Sized for the
-// full 200-line bitmap height; only the rows a given face's ymin..ymax
-// spans are ever touched.
-static int16_t scan_xmin[200];
-static int16_t scan_xmax[200];
+// Per-scanline x-extent accumulator for fill_face()/fill_face_gouraud(),
+// one entry per bitmap row (only the rows a given face's ymin..ymax
+// spans are ever touched); SCAN_IMIN/SCAN_IMAX are fill_face_gouraud()'s
+// parallel per-row interpolated vertex-intensity (see vertex_dot[]) at
+// whichever edge crossing produced SCAN_XMIN[y]/SCAN_XMAX[y] -- written
+// by edge_scan_i() in lockstep with the x it's paired with, so
+// fill_row_gouraud() can linearly interpolate intensity across x
+// between (SCAN_XMIN[y], SCAN_IMIN[y]) and (SCAN_XMAX[y], SCAN_IMAX[y]),
+// the same DDA idea as x, just carried alongside it.
+//
+// NOT plain `static int16_t[200]` -- SCAN_XMIN/SCAN_XMAX originally
+// were (pre-Stage-2), and SCAN_IMIN/SCAN_IMAX were added the same way.
+// Bug history: the compiler/linker has no idea $4000+ is reserved for
+// BUF_A_SCREEN/BUF_A_BITMAP (see that #define's comment) -- nothing
+// enforces the boundary, it just happened to hold while this program
+// was small. Adding MODE_GOURAUD's ~6 new rendering functions grew the
+// static local-variable footprint llvm-mos allocates for them enough
+// that regular BSS placement pushed SCAN_XMAX[] (pre-existing, e.g.
+// unrelated to the *new* arrays) itself past $4000, and moving only
+// the two new arrays out first still left SCAN_XMAX[] overlapping
+// BUF_A_SCREEN's $4000-$43E7 window by about 100 bytes -- writing it
+// silently corrupted screen RAM moments after it had just been
+// memset() to FLAT_SCREEN_COLOR, causing GouraudShadingTests.
+// test_screen_ram_is_uniform_flat_color to fail (diagnosed via `nm -n`
+// showing the array's linked address landing inside $4000-$43e7).
+// Fixed by moving all four arrays out of linker-managed BSS entirely,
+// into the unused gap between BUF_A_SCREEN ($4000-$43E7) and
+// BUF_A_BITMAP ($6000-$7FFF) -- outside both windows the VIC actually
+// reads, same manual-addressing style as those buffers themselves, and
+// leaving several KB of headroom for later stages (ALM, Phong) that
+// will need their own scratch memory. See also src/link.ld, which
+// turns any *future* BSS overflow past $4000 into a hard link error
+// instead of this kind of silent corruption.
+#define SCAN_XMIN ((int16_t *)0x4400) // 200 entries, 400 bytes
+#define SCAN_XMAX ((int16_t *)0x4590) // 200 entries, 400 bytes (0x4400+400)
+#define SCAN_IMIN ((int16_t *)0x4720) // 200 entries, 400 bytes (0x4590+400)
+#define SCAN_IMAX ((int16_t *)0x48b0) // 200 entries, 400 bytes (0x4720+400)
 
 // Points at whichever buffer is currently being drawn into (the one
 // NOT on screen). Sub-frame draw progress is only ever visible in
@@ -342,8 +389,12 @@ static volatile uint8_t *back_bitmap;
 // entire time in a given mode (see mc_clear_mask's comment).
 static volatile uint8_t *back_screen;
 
-// Render mode, switched live via the '1'/'2' keys (see poll_mode_keys()).
-enum { MODE_WIREFRAME = 0, MODE_FLAT = 1 };
+// Render mode, switched live via the '1'/'2'/'3' keys (see
+// poll_mode_keys()). MODE_GOURAUD is Stage 2 of IMPLEMENTATION_PLAN.md:
+// same two fixed fill colors as MODE_FLAT (FLAT_SCREEN_COLOR), but
+// face_pixel_code[]'s one-code-per-face choice is replaced by a
+// per-pixel dithered choice between them (see fill_row_gouraud()).
+enum { MODE_WIREFRAME = 0, MODE_FLAT = 1, MODE_GOURAUD = 2 };
 static uint8_t render_mode = MODE_WIREFRAME;
 
 // Tracks which mode each buffer's screen RAM is currently set up for,
@@ -574,48 +625,58 @@ static void poll_turbo_keys(uint8_t *speed) {
 // threshold).
 #define MIN_FLAT_SHADING_SPEED_INDEX 7
 
-// Direct keyboard matrix scan for '1' (wireframe) and '2' (flat
-// shading), same edge-triggered approach as poll_turbo_keys() and for
-// the same reason (one physical tap must select exactly one mode, not
-// one per frame the key stays held). Both keys live in column PA7;
-// '1' is row PB0, '2' is row PB3 -- cross-checked against this
+// Direct keyboard matrix scan for '1' (wireframe), '2' (flat shading)
+// and '3' (Gouraud dithering, MODE_GOURAUD), same edge-triggered
+// approach as poll_turbo_keys() and for the same reason (one physical
+// tap must select exactly one mode, not one per frame the key stays
+// held). '1'/'2' live in column PA7 (row PB0/PB3); '3' lives in a
+// *different* column, PA1, row PB0 -- cross-checked against this
 // machine's VICE positional keymap (/usr/share/vice/C64/gtk3_pos.vkm:
-// "1 7 0 8" / "2 7 3 8") and the CIA1 read_ciapb() logic in the local
-// patched VICE checkout (src/c64/c64cia1.c), not just recalled from
-// memory -- see the c64-ultimate-development skill's warning about a
-// web summary once getting a row number wrong.
+// "1 7 0 8" / "2 7 3 8") and the local checkout's symbolic keymap
+// (data/C64/gtk3_sym.vkm: "1 7 0 0" / "2 7 3 0" / "3 1 0 0", the format
+// being "key col row flags") and the CIA1 read_ciapb() logic in the
+// local patched VICE checkout (src/c64/c64cia1.c), not just recalled
+// from memory -- see the c64-ultimate-development skill's warning
+// about a web summary once getting a row number wrong. Needs its own
+// CIA1.pra column-select/read pair, same as poll_turbo_keys() using a
+// different column from poll_mode_keys()'s original PA7 -- only one
+// column can be selected at a time.
 //
-// Flat shading needs real turbo hardware (has_turbo) to mean anything
-// -- without it there's no faster speed to switch to at all, so '2' is
-// simply ignored, same as if it hadn't been pressed (matches '2'
-// having no effect prior to this mode existing). With has_turbo,
-// pressing '2' below MIN_FLAT_SHADING_SPEED_INDEX actively raises
-// *speed (and the live U64_SPEED register) up to it instead of just
-// refusing the key -- this demo is about comparing render costs at a
-// given speed, not making the user manually hunt for the right speed
-// first. '1' (back to wireframe) always works, at any speed, with or
-// without turbo.
+// Flat/Gouraud shading both need real turbo hardware (has_turbo) to
+// mean anything -- without it there's no faster speed to switch to at
+// all, so '2'/'3' are simply ignored, same as if they hadn't been
+// pressed. With has_turbo, pressing '2' or '3' below
+// MIN_FLAT_SHADING_SPEED_INDEX actively raises *speed (and the live
+// U64_SPEED register) up to it instead of just refusing the key --
+// this demo is about comparing render costs at a given speed, not
+// making the user manually hunt for the right speed first. '1' (back
+// to wireframe) always works, at any speed, with or without turbo.
 static void poll_mode_keys(uint8_t *mode, uint8_t has_turbo, uint8_t *speed) {
   static uint8_t one_was_down = 0;
   static uint8_t two_was_down = 0;
+  static uint8_t three_was_down = 0;
 
   CIA1.pra = 0x7f; // select column PA7 only
-  uint8_t rows = CIA1.prb;
+  uint8_t rows7 = CIA1.prb;
+  CIA1.pra = 0xfd; // select column PA1 only ('3')
+  uint8_t rows1 = CIA1.prb;
   CIA1.pra = 0xff; // deselect
 
-  uint8_t one_down = !(rows & 0x01); // '1' (PB0)
-  uint8_t two_down = !(rows & 0x08); // '2' (PB3)
+  uint8_t one_down = !(rows7 & 0x01);   // '1' (PB0, column PA7)
+  uint8_t two_down = !(rows7 & 0x08);   // '2' (PB3, column PA7)
+  uint8_t three_down = !(rows1 & 0x01); // '3' (PB0, column PA1)
 
-  // Independent ifs, not if/else-if: with else-if, '1' and '2' edging
-  // down in the very same polled frame (a real possibility, not just
-  // a rolled keypress -- both live in the same 50Hz poll window) would
-  // let '1' win that frame and leave two_was_down set to 1 regardless,
-  // since the was_down update below is unconditional. '2' would then
-  // never see a fresh down-edge again until fully released and
-  // re-pressed on its own -- flat mode silently stuck unreachable.
-  // Independent ifs still can't act on both in one frame (only one
-  // mode can be active), but neither key's edge goes unconsumed: if
-  // both fire, '2' simply runs second and wins that frame.
+  // Independent ifs, not if/else-if: with else-if, two of these edging
+  // down in the very same polled frame (a real possibility, not just a
+  // rolled keypress -- all live in the same 50Hz poll window) would let
+  // an earlier one win that frame and leave a later one's *_was_down
+  // set to 1 regardless, since the was_down update below is
+  // unconditional -- that key would then never see a fresh down-edge
+  // again until fully released and re-pressed on its own, its mode
+  // silently stuck unreachable. Independent ifs still can't act on more
+  // than one in one frame (only one mode can be active), but no key's
+  // edge goes unconsumed: if several fire, the last one in source order
+  // simply wins that frame.
   if (one_down && !one_was_down) {
     *mode = MODE_WIREFRAME;
   }
@@ -626,9 +687,17 @@ static void poll_mode_keys(uint8_t *mode, uint8_t has_turbo, uint8_t *speed) {
     }
     *mode = MODE_FLAT;
   }
+  if (three_down && !three_was_down && has_turbo) {
+    if (*speed < MIN_FLAT_SHADING_SPEED_INDEX) {
+      *speed = MIN_FLAT_SHADING_SPEED_INDEX;
+      U64_SPEED = *speed;
+    }
+    *mode = MODE_GOURAUD;
+  }
 
   one_was_down = one_down;
   two_was_down = two_down;
+  three_was_down = three_down;
 }
 
 // Clears both buffers while the VIC is still showing the normal text
@@ -788,61 +857,6 @@ static uint8_t face_visible(const uint8_t *idx) {
   return cross > 0;
 }
 
-// Records this edge's x position at every scanline it crosses into
-// scan_xmin[]/scan_xmax[] (fill_face() takes the min/max across all 4
-// edges of a face per row). Walks y monotonically by 1 and
-// accumulates x via error terms, the same integer-DDA idea as
-// draw_line()'s Bresenham but specialized for "exactly one x per y
-// step, y always increasing" -- what a scanline polygon edge table
-// needs, regardless of how steep or shallow the edge is.
-//
-// Inclusive of both y0 and y1: a face's absolute bottommost vertex is
-// always the excluded y1 endpoint of *both* its incident edges under a
-// half-open [y0, y1) convention, so scan_xmin[]/scan_xmax[] for that
-// exact row would never get written at all and fill_face()'s
-// min<=max guard would skip it -- a real background-colored notch
-// along a face's bottom edge, only not visible currently because
-// outline_edge() happens to redraw every edge pixel afterward
-// regardless. Recording a shared vertex's row from both of its
-// incident edges (which inclusive y1 does, since the next edge's y0
-// covers the same row again) is harmless, not a double-count: both
-// edges report the same x there, and scan_xmin/scan_xmax take a
-// min/max, so the redundant second write changes nothing.
-static void edge_scan(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
-  if (y0 == y1) {
-    return; // horizontal edge: no scanline crossings to record
-  }
-  if (y0 > y1) {
-    int16_t t = x0;
-    x0 = x1;
-    x1 = t;
-    t = y0;
-    y0 = y1;
-    y1 = t;
-  }
-
-  int16_t dy = y1 - y0;
-  int16_t dx = x1 - x0;
-  int8_t step = (dx >= 0) ? 1 : -1;
-  int16_t adx = (dx >= 0) ? dx : -dx;
-  int16_t x = x0;
-  int16_t err = dy >> 1; // symmetric rounding, same idea as draw_line()
-
-  for (int16_t y = y0; y <= y1; y++) {
-    if (x < scan_xmin[y]) {
-      scan_xmin[y] = x;
-    }
-    if (x > scan_xmax[y]) {
-      scan_xmax[y] = x;
-    }
-    err -= adx;
-    while (err < 0) {
-      x += step;
-      err += dy;
-    }
-  }
-}
-
 // Fills one scanline segment solid in the back buffer's bitmap with
 // pixel code `code` (MC_FG or MC_FACE_B -- see face_pixel_code[]).
 // Only touches the bitmap: since both codes' colors are fixed for the
@@ -921,39 +935,6 @@ static void fill_row(int16_t y, int16_t x0, int16_t x1, uint8_t code) {
   }
 }
 
-// Scan-converts and fills one convex quad face, solid, in pixel code
-// `code` (see face_pixel_code[]/fill_row()).
-static void fill_face(const uint8_t *idx, uint8_t code) {
-  int16_t ymin = proj_y[idx[0]];
-  int16_t ymax = ymin;
-  for (uint8_t j = 1; j < 4; j++) {
-    int16_t y = proj_y[idx[j]];
-    if (y < ymin) {
-      ymin = y;
-    }
-    if (y > ymax) {
-      ymax = y;
-    }
-  }
-
-  for (int16_t y = ymin; y <= ymax; y++) {
-    scan_xmin[y] = 32767;
-    scan_xmax[y] = -32768;
-  }
-
-  for (uint8_t j = 0; j < 4; j++) {
-    uint8_t a = idx[j];
-    uint8_t b = idx[(j + 1) & 3];
-    edge_scan(proj_x[a], proj_y[a], proj_x[b], proj_y[b]);
-  }
-
-  for (int16_t y = ymin; y <= ymax; y++) {
-    if (scan_xmin[y] <= scan_xmax[y]) {
-      fill_row(y, scan_xmin[y], scan_xmax[y], code);
-    }
-  }
-}
-
 // Draws a genuine, pixel-precise outline along one face edge: each
 // edge pixel is coded MC_OUTLINE (color RAM, fixed to
 // WIREFRAME_LINE_COLOR once in enable_bitmap_display() -- see
@@ -1000,36 +981,6 @@ static void outline_edge(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
     if (e2 <= dx) {
       err += dx;
       y0 += sy;
-    }
-  }
-}
-
-// Flat-shading frame: cull, solid-fill each front-facing face, then
-// outline all of them. For a convex shape under orthographic
-// projection with correct culling, the visible faces (up to 3 of the
-// cube's 6) tile the silhouette without overlapping each other's
-// interior -- no depth/painter's-algorithm sort needed. The outline
-// pass runs only after every fill above is done (not interleaved
-// per-face), so a later face's fill can never paint back over an
-// earlier face's already-stamped outline.
-static void draw_faces_flat(void) {
-  uint8_t visible[6];
-
-  for (uint8_t f = 0; f < 6; f++) {
-    visible[f] = face_visible(cube_faces[f]);
-    if (visible[f]) {
-      fill_face(cube_faces[f], face_pixel_code[f]);
-    }
-  }
-
-  for (uint8_t f = 0; f < 6; f++) {
-    if (visible[f]) {
-      const uint8_t *idx = cube_faces[f];
-      for (uint8_t j = 0; j < 4; j++) {
-        uint8_t a = idx[j];
-        uint8_t b = idx[(j + 1) & 3];
-        outline_edge(proj_x[a], proj_y[a], proj_x[b], proj_y[b]);
-      }
     }
   }
 }
@@ -1127,6 +1078,289 @@ static void light_faces(uint8_t angle_x, uint8_t angle_y) {
   face_pixel_code[5] = (dot_right > 0) ? MC_FG : MC_FACE_B;
 }
 
+// Fills in vertex_dot[] for this frame -- Stage 2 (IMPLEMENTATION_PLAN.md)'s
+// per-vertex analogue of light_faces(). Unlike face normals, a cube's
+// vertex normal isn't a separately tabulated thing: at any corner, the
+// average of that corner's 3 adjacent face normals (each a unit axis
+// vector, see cube_faces[]'s comment) points in exactly the same
+// direction as the vector from the cube's center to that corner --
+// true specifically because a cube's corners are equidistant from
+// center along all 3 axes, not a general-polyhedron trick. So
+// cube_verts[i] itself, rotated the same way rotate_and_project()
+// rotates it, already *is* (a scalar multiple of) vertex i's normal --
+// no separate vertex-normal table needed.
+static void light_gouraud_vertices(uint8_t angle_x, uint8_t angle_y) {
+  int16_t sx = SIN(angle_x), cx = COS(angle_x);
+  int16_t sy = SIN(angle_y), cy = COS(angle_y);
+
+  for (uint8_t i = 0; i < 8; i++) {
+    int16_t rx, ry, rz;
+    rotate_vec(cube_verts[i][0], cube_verts[i][1], cube_verts[i][2], sx, cx,
+               sy, cy, &rx, &ry, &rz);
+    // rx/ry/rz are bounded by cube_verts[]'s own magnitude
+    // (CUBE_SIZE*sqrt(3), ~95 -- rotation preserves length), so this
+    // dot product against light_dir[] stays well within int16_t after
+    // the cast; no rescaling needed the way NORMAL_SCALE's comment
+    // discusses for light_faces()'s axis vectors.
+    int32_t dot = (int32_t)rx * light_dir[0] + (int32_t)ry * light_dir[1] +
+                  (int32_t)rz * light_dir[2];
+    vertex_dot[i] = (int16_t)dot;
+  }
+}
+
+// 2x2 ordered-dither bias, Bayer-ordered (0,2,3,1 quadrants -> evenly
+// spaced bias steps), added to an interpolated vertex_dot[] value
+// before thresholding at zero in gouraud_dither_code(). Turns Stage 1's
+// single hard MC_FG/MC_FACE_B cutoff into a dithered transition band a
+// few thousand dot-units wide (see vertex_dot[]'s comment for that
+// value's ~+-10000 range) instead of one flat boundary -- the "fake
+// extra shades via dithering" approach IMPLEMENTATION_PLAN.md's Stage 2
+// describes, using only the two fill codes MODE_FLAT already has.
+#define GOURAUD_DITHER_AMPLITUDE 3000
+static const int16_t gouraud_bayer2x2[2][2] = {
+    {-GOURAUD_DITHER_AMPLITUDE, GOURAUD_DITHER_AMPLITUDE / 3},
+    {GOURAUD_DITHER_AMPLITUDE, -GOURAUD_DITHER_AMPLITUDE / 3},
+};
+
+static uint8_t gouraud_dither_code(int16_t intensity, uint8_t x, uint8_t y) {
+  int16_t bias = gouraud_bayer2x2[y & 1][x & 1];
+  return (intensity + bias) > 0 ? MC_FG : MC_FACE_B;
+}
+
+// Per-pixel dithered fill for MODE_GOURAUD -- fill_row()'s byte-batched
+// fast path doesn't apply here: the pixel code can differ from one
+// multicolor pixel to the next by design (see gouraud_dither_code()),
+// so there's no run of identical pixels to collapse into a single
+// store. That's a deliberate cost, not an oversight -- Stage 2 exists
+// specifically to make a per-pixel shading cost visible on the FPS HUD,
+// the same way MODE_FLAT made per-pixel solid fill visible against
+// MODE_WIREFRAME.
+//
+// i0/i1 are the interpolated vertex_dot[] value at x0/x1 respectively
+// (see edge_scan_i()); intensity is linearly interpolated across the
+// span between them, one integer division per pixel -- simple and
+// obviously correct over clever, appropriate for a mode whose entire
+// point is to be measured, not hidden.
+static void fill_row_gouraud(int16_t y, int16_t x0, int16_t x1, int16_t i0,
+                              int16_t i1) {
+  uint8_t mc_x0 = (uint8_t)(x0 >> 1);
+  uint8_t mc_x1 = (uint8_t)(x1 >> 1);
+  uint16_t row_off = row_offset[(uint8_t)(y >> 3)];
+  uint8_t bit_row = (uint8_t)(y & 7);
+  uint8_t yy = (uint8_t)y;
+  int16_t span = mc_x1 - mc_x0;
+  int32_t di = (int32_t)i1 - i0;
+
+  for (uint8_t mc_x = mc_x0; mc_x <= mc_x1; mc_x++) {
+    int16_t intensity =
+        (span == 0) ? i0 : (int16_t)(i0 + di * (mc_x - mc_x0) / span);
+    uint8_t code = gouraud_dither_code(intensity, mc_x, yy);
+    uint8_t pos = mc_x & 3;
+    uint16_t off = row_off + (uint16_t)(mc_x >> 2) * 8 + bit_row;
+    MC_WRITE(off, pos, code);
+  }
+}
+
+// Shared DDA walk behind edge_scan()/edge_scan_i() -- records this
+// edge's x position at every scanline it crosses into SCAN_XMIN[]/
+// SCAN_XMAX[] (fill_face_core() takes the min/max across all 4 edges
+// of a face per row). Walks y monotonically by 1 and accumulates x via
+// error terms, the same integer-DDA idea as draw_line()'s Bresenham
+// but specialized for "exactly one x per y step, y always increasing"
+// -- what a scanline polygon edge table needs, regardless of how steep
+// or shallow the edge is.
+//
+// track_intensity selects edge_scan_i()'s behavior (MODE_GOURAUD): i0
+// (at (x0,y0))/i1 (at (x1,y1)) are interpolated alongside x and
+// recorded into SCAN_IMIN[]/SCAN_IMAX[] in lockstep with whichever of
+// SCAN_XMIN[]/SCAN_XMAX[] this edge's x actually updates at each row,
+// preserving the pairing between a row's leftmost/rightmost x and its
+// intensity there, the same way fill_face_core() needs it for
+// fill_row_gouraud()'s per-pixel interpolation. Unlike x's
+// Bresenham-style DDA (bounded step count: x's total span is at most
+// the screen width), i's total span can be many thousands of units
+// (see vertex_dot[]'s comment) over as few as 1 row of dy, so
+// accumulating it the same incremental way could spin thousands of
+// loop iterations for one row -- a plain division per row avoids that
+// (one division per scanline this edge crosses, not per pixel, nowhere
+// near fill_row_gouraud()'s per-pixel cost), guarded by
+// track_intensity so edge_scan() (MODE_FLAT, i0/i1 meaningless) skips
+// it -- ternary short-circuits, so the unused branch's division never
+// runs.
+//
+// Inclusive of both y0 and y1: a face's absolute bottommost vertex is
+// always the excluded y1 endpoint of *both* its incident edges under a
+// half-open [y0, y1) convention, so SCAN_XMIN[]/SCAN_XMAX[] for that
+// exact row would never get written at all and fill_face_core()'s
+// min<=max guard would skip it -- a real background-colored notch
+// along a face's bottom edge, only not visible currently because
+// outline_edge() happens to redraw every edge pixel afterward
+// regardless. Recording a shared vertex's row from both of its
+// incident edges (which inclusive y1 does, since the next edge's y0
+// covers the same row again) is harmless, not a double-count: both
+// edges report the same x there, and SCAN_XMIN/SCAN_XMAX take a
+// min/max, so the redundant second write changes nothing.
+static void edge_scan_core(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
+                            int16_t i0, int16_t i1, uint8_t track_intensity) {
+  if (y0 == y1) {
+    return; // horizontal edge: no scanline crossings to record
+  }
+  if (y0 > y1) {
+    int16_t t = x0;
+    x0 = x1;
+    x1 = t;
+    t = y0;
+    y0 = y1;
+    y1 = t;
+    t = i0;
+    i0 = i1;
+    i1 = t;
+  }
+
+  int16_t dy = y1 - y0;
+  int16_t dx = x1 - x0;
+  int8_t step = (dx >= 0) ? 1 : -1;
+  int16_t adx = (dx >= 0) ? dx : -dx;
+  int16_t x = x0;
+  int16_t err = dy >> 1; // symmetric rounding, same idea as draw_line()
+  int32_t di = (int32_t)i1 - i0;
+
+  for (int16_t y = y0; y <= y1; y++) {
+    int16_t i = track_intensity ? (int16_t)(i0 + di * (y - y0) / dy) : 0;
+    if (x < SCAN_XMIN[y]) {
+      SCAN_XMIN[y] = x;
+      if (track_intensity) {
+        SCAN_IMIN[y] = i;
+      }
+    }
+    if (x > SCAN_XMAX[y]) {
+      SCAN_XMAX[y] = x;
+      if (track_intensity) {
+        SCAN_IMAX[y] = i;
+      }
+    }
+    err -= adx;
+    while (err < 0) {
+      x += step;
+      err += dy;
+    }
+  }
+}
+
+static void edge_scan(int16_t x0, int16_t y0, int16_t x1, int16_t y1) {
+  edge_scan_core(x0, y0, x1, y1, 0, 0, 0);
+}
+
+static void edge_scan_i(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
+                         int16_t i0, int16_t i1) {
+  edge_scan_core(x0, y0, x1, y1, i0, i1, 1);
+}
+
+// Shared scan-conversion behind fill_face()/fill_face_gouraud():
+// finds the face's ymin/ymax, resets SCAN_XMIN[]/SCAN_XMAX[] across
+// that range, walks all 4 edges via edge_scan()/edge_scan_i(), then
+// fills each row via fill_row()/fill_row_gouraud() -- gouraud selects
+// the per-pixel dithered MODE_GOURAUD path (SCAN_IMIN[]/SCAN_IMAX[],
+// vertex_dot[]-driven) over the flat MODE_FLAT path (a single fixed
+// `code`, ignored when gouraud is set).
+static void fill_face_core(const uint8_t *idx, uint8_t gouraud,
+                            uint8_t code) {
+  int16_t ymin = proj_y[idx[0]];
+  int16_t ymax = ymin;
+  for (uint8_t j = 1; j < 4; j++) {
+    int16_t y = proj_y[idx[j]];
+    if (y < ymin) {
+      ymin = y;
+    }
+    if (y > ymax) {
+      ymax = y;
+    }
+  }
+
+  for (int16_t y = ymin; y <= ymax; y++) {
+    SCAN_XMIN[y] = 32767;
+    SCAN_XMAX[y] = -32768;
+  }
+
+  for (uint8_t j = 0; j < 4; j++) {
+    uint8_t a = idx[j];
+    uint8_t b = idx[(j + 1) & 3];
+    if (gouraud) {
+      edge_scan_i(proj_x[a], proj_y[a], proj_x[b], proj_y[b], vertex_dot[a],
+                  vertex_dot[b]);
+    } else {
+      edge_scan(proj_x[a], proj_y[a], proj_x[b], proj_y[b]);
+    }
+  }
+
+  for (int16_t y = ymin; y <= ymax; y++) {
+    if (SCAN_XMIN[y] <= SCAN_XMAX[y]) {
+      if (gouraud) {
+        fill_row_gouraud(y, SCAN_XMIN[y], SCAN_XMAX[y], SCAN_IMIN[y],
+                          SCAN_IMAX[y]);
+      } else {
+        fill_row(y, SCAN_XMIN[y], SCAN_XMAX[y], code);
+      }
+    }
+  }
+}
+
+// Scan-converts and fills one convex quad face, solid, in pixel code
+// `code` (see face_pixel_code[]/fill_row()).
+static void fill_face(const uint8_t *idx, uint8_t code) {
+  fill_face_core(idx, 0, code);
+}
+
+// Scan-converts and dither-fills one convex quad face for MODE_GOURAUD
+// (see fill_row_gouraud()).
+static void fill_face_gouraud(const uint8_t *idx) {
+  fill_face_core(idx, 1, 0);
+}
+
+// Shared frame logic behind draw_faces_flat()/draw_faces_gouraud():
+// cull, fill each front-facing face (fill_face()+face_pixel_code[] for
+// flat, fill_face_gouraud() for gouraud), then outline all of them.
+// For a convex shape under orthographic projection with correct
+// culling, the visible faces (up to 3 of the cube's 6) tile the
+// silhouette without overlapping each other's interior -- no
+// depth/painter's-algorithm sort needed. The outline pass runs only
+// after every fill above is done (not interleaved per-face), so a
+// later face's fill can never paint back over an earlier face's
+// already-stamped outline.
+static void draw_faces_core(uint8_t gouraud) {
+  uint8_t visible[6];
+
+  for (uint8_t f = 0; f < 6; f++) {
+    visible[f] = face_visible(cube_faces[f]);
+    if (visible[f]) {
+      if (gouraud) {
+        fill_face_gouraud(cube_faces[f]);
+      } else {
+        fill_face(cube_faces[f], face_pixel_code[f]);
+      }
+    }
+  }
+
+  for (uint8_t f = 0; f < 6; f++) {
+    if (visible[f]) {
+      const uint8_t *idx = cube_faces[f];
+      for (uint8_t j = 0; j < 4; j++) {
+        uint8_t a = idx[j];
+        uint8_t b = idx[(j + 1) & 3];
+        outline_edge(proj_x[a], proj_y[a], proj_x[b], proj_y[b]);
+      }
+    }
+  }
+}
+
+static void draw_faces_flat(void) {
+  draw_faces_core(0);
+}
+
+static void draw_faces_gouraud(void) {
+  draw_faces_core(1);
+}
+
 int main(void) {
   uint8_t speed = 0;
   uint8_t angle_x = 0, angle_y = 0;
@@ -1171,13 +1405,20 @@ int main(void) {
     // after render_mode actually changed -- see buf_mode's comment for
     // why nothing needs it touched again while the mode stays the same.
     if (buf_mode[next_buf] != render_mode) {
-      memset((void *)back_screen,
-             render_mode == MODE_FLAT ? FLAT_SCREEN_COLOR : DEFAULT_SCREEN_COLOR, 1000);
+      // MODE_GOURAUD reuses MODE_FLAT's FLAT_SCREEN_COLOR: it's still
+      // only ever the same two fixed fill colors (MC_FG/MC_FACE_B), see
+      // MODE_GOURAUD's comment -- only which pixels get which code
+      // changes, not what the codes mean.
+      uint8_t flat_screen = (render_mode == MODE_FLAT || render_mode == MODE_GOURAUD);
+      memset((void *)back_screen, flat_screen ? FLAT_SCREEN_COLOR : DEFAULT_SCREEN_COLOR, 1000);
       buf_mode[next_buf] = render_mode;
     }
     if (render_mode == MODE_FLAT) {
       light_faces(angle_x, angle_y);
       draw_faces_flat();
+    } else if (render_mode == MODE_GOURAUD) {
+      light_gouraud_vertices(angle_x, angle_y);
+      draw_faces_gouraud();
     } else {
       draw_cube(proj_x, proj_y);
     }

@@ -197,5 +197,102 @@ class FlatShadingTests(unittest.TestCase):
         )
 
 
+def mixed_fill_byte_count(bitmap_bytes):
+    """Counts bitmap bytes (one multicolor-pixel row of one 8x8 cell,
+    see multicolor_codes()'s comment on the 4-pixels/byte packing) that
+    contain BOTH MC_FG (1) and MC_FACE_B (2), and no MC_OUTLINE (3) --
+    i.e. cells whose 4 pixels are a genuine two-tone mix from shading
+    alone, not an outline row and not just two different faces meeting
+    at a shared cell boundary. Stage 1 flat shading (src/main.c's
+    light_faces()/fill_face()) only ever produces this at the rare cell
+    where two differently-lit *faces* share a boundary; MODE_GOURAUD's
+    per-pixel dithering (light_gouraud_vertices()/gouraud_dither_code())
+    should produce many more, including well inside a single face's
+    interior -- see GouraudShadingTests.test_dithering_produces_more_
+    mixed_cells_than_flat_mode for why that comparison is the actual
+    proof this is dithering, not a flat fill relabeled."""
+    count = 0
+    for byte in bitmap_bytes:
+        codes = {(byte >> shift) & 3 for shift in (6, 4, 2, 0)}
+        if 1 in codes and 2 in codes and 3 not in codes:
+            count += 1
+    return count
+
+
+class GouraudShadingTests(unittest.TestCase):
+    # Same two fixed fill colors as flat mode -- MODE_GOURAUD's comment
+    # in src/main.c: only which pixels get which code changes, not what
+    # the codes mean. See FlatShadingTests.FLAT_SCREEN_BYTE.
+    FLAT_SCREEN_BYTE = FlatShadingTests.FLAT_SCREEN_BYTE
+
+    # render_mode is forced to MODE_GOURAUD (2) via a direct memory
+    # poke, same technique and same reasoning as FlatShadingTests (see
+    # its comment) -- exercises draw_faces_gouraud()'s pipeline
+    # (fill_face_gouraud(), edge_scan_i(), fill_row_gouraud()), not
+    # poll_mode_keys()'s '3' handling or its turbo-speed gate.
+    def test_screen_ram_is_uniform_flat_color(self):
+        """Both buffers' screen RAM must be entirely FLAT_SCREEN_BYTE,
+        same as flat mode -- MODE_GOURAUD reuses FLAT_SCREEN_COLOR, see
+        that #define's comment in src/main.c."""
+        for buf in ("gouraud_a_screen", "gouraud_b_screen"):
+            with self.subTest(buf=buf):
+                screen = RESULT[buf]
+                self.assertTrue(
+                    all(b == self.FLAT_SCREEN_BYTE for b in screen),
+                    f"{buf} is not uniformly 0x{self.FLAT_SCREEN_BYTE:02x}",
+                )
+
+    def test_bitmap_not_blank(self):
+        """draw_faces_gouraud() must actually draw something."""
+        for buf in ("gouraud_a_bitmap", "gouraud_b_bitmap"):
+            with self.subTest(buf=buf):
+                nonzero = sum(1 for b in RESULT[buf] if b)
+                self.assertGreater(
+                    nonzero, 0, f"{buf} is entirely blank in Gouraud mode"
+                )
+
+    def test_bitmap_uses_both_fill_codes(self):
+        """Both MC_FG and MC_FACE_B pixel codes must appear -- confirms
+        gouraud_dither_code() is actually picking both sides of the
+        dither, not collapsing every pixel to one code."""
+        for buf in ("gouraud_a_bitmap", "gouraud_b_bitmap"):
+            with self.subTest(buf=buf):
+                codes = multicolor_codes(RESULT[buf])
+                self.assertIn(1, codes, f"{buf} has no MC_FG (01) pixels")
+                self.assertIn(2, codes, f"{buf} has no MC_FACE_B (10) pixels")
+
+    def test_bitmap_has_outline_pixels(self):
+        """MC_OUTLINE (code 11) must appear -- draw_faces_gouraud() still
+        outlines every visible face, same as draw_faces_flat()."""
+        for buf in ("gouraud_a_bitmap", "gouraud_b_bitmap"):
+            with self.subTest(buf=buf):
+                codes = multicolor_codes(RESULT[buf])
+                self.assertIn(3, codes, f"{buf} has no MC_OUTLINE (11) pixels")
+
+    def test_dithering_produces_more_mixed_cells_than_flat_mode(self):
+        """The actual point of Stage 2 (IMPLEMENTATION_PLAN.md): shading
+        must vary *within* a face, not just be a flat per-face fill
+        mislabeled as Gouraud. See mixed_fill_byte_count()'s comment for
+        why a higher count of mixed (FG+FACE_B, no outline) cells than
+        flat mode's is the discriminating signal -- flat mode can only
+        get a mixed cell at a face-to-face boundary, Gouraud's per-pixel
+        dithering produces them inside faces too."""
+        for buf_gouraud, buf_flat in (
+            ("gouraud_a_bitmap", "flat_a_bitmap"),
+            ("gouraud_b_bitmap", "flat_b_bitmap"),
+        ):
+            with self.subTest(buf=buf_gouraud):
+                gouraud_mixed = mixed_fill_byte_count(RESULT[buf_gouraud])
+                flat_mixed = mixed_fill_byte_count(RESULT[buf_flat])
+                self.assertGreater(
+                    gouraud_mixed,
+                    flat_mixed,
+                    f"{buf_gouraud} has {gouraud_mixed} mixed (FG+FACE_B, "
+                    f"no outline) cells, not more than {buf_flat}'s "
+                    f"{flat_mixed} -- looks like a flat fill, not "
+                    "per-pixel dithering",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

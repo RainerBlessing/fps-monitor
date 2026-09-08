@@ -73,7 +73,21 @@ class HarnessError(RuntimeError):
 def build():
     BUILD_DIR.mkdir(exist_ok=True)
     subprocess.run(
-        [str(LLVM_MOS_CLANG), "--target=mos-c64", "-Os", "-o", str(PRG), str(SRC)],
+        [
+            str(LLVM_MOS_CLANG),
+            "--target=mos-c64",
+            "-Os",
+            # Use this project's src/link.ld (via -L, not -T -- see that
+            # file's comment for why) instead of the SDK's stock one: it
+            # keeps BSS/data out of $4000+, which main.c manually
+            # reserves for the VIC-II double buffers. Without it, a
+            # future growth in static footprint can silently overlap
+            # and corrupt those buffers instead of failing the link.
+            "-Wl,-L,src",
+            "-o",
+            str(PRG),
+            str(SRC),
+        ],
         check=True,
         timeout=60,
     )
@@ -131,6 +145,10 @@ def generate_vmon(irq_entry, irq_exit, render_mode_addr, face_pixel_code_addr):
         "flat_b_bitmap": BUILD_DIR / "dump_flat_b_bitmap.bin",
         "face_codes_early": BUILD_DIR / "dump_face_codes_early.bin",
         "face_codes_later": BUILD_DIR / "dump_face_codes_later.bin",
+        "gouraud_a_screen": BUILD_DIR / "dump_gouraud_a_screen.bin",
+        "gouraud_a_bitmap": BUILD_DIR / "dump_gouraud_a_bitmap.bin",
+        "gouraud_b_screen": BUILD_DIR / "dump_gouraud_b_screen.bin",
+        "gouraud_b_bitmap": BUILD_DIR / "dump_gouraud_b_bitmap.bin",
     }
     face_pixel_code_end = face_pixel_code_addr + 5  # 6-byte array
     # Number of extra dd00-triggered frames to let pass before
@@ -222,6 +240,45 @@ bsave "{dumps['face_codes_early']}" 0 {face_pixel_code_addr:x} {face_pixel_code_
 bsave "{dumps['face_codes_later']}" 0 {face_pixel_code_addr:x} {face_pixel_code_end:x}
 delete
 
+; --- Force Gouraud dithering mode (Stage 2 of IMPLEMENTATION_PLAN.md),
+; the same direct-poke technique as flat mode above (not a simulated
+; keypress -- see that section's comment). This `fill` runs with the
+; CPU halted exactly where the last `goto` above stopped it: right
+; after a dd00 store (that's what the armed watch stops on), before
+; main()'s loop has advanced to `display_buf = next_buf;` -- so the
+; very next `goto` below draws a genuinely new frame under the new
+; render_mode, and buffers strictly alternate every frame, so 2 flips
+; is enough for both to converge to FLAT_SCREEN_COLOR (buf_mode[], see
+; main.c's loop). This invariant (CPU halted at a dd00 boundary right
+; before this `fill`) is what makes 2 sufficient -- it depends on every
+; section above ending on a dd00-triggered stop, not some other
+; breakpoint type, so if a future edit inserts a different kind of stop
+; (e.g. an `until <addr>`) directly before this fill, re-derive whether
+; 2 is still enough rather than assuming it. 3 here, not 2, for a
+; one-frame margin against exactly that kind of drift, at a modest
+; extra real-time cost (see below).
+;
+; Only 3 goto's here, not 6 like the flat section above: each Gouraud
+; frame's per-pixel interpolation (fill_row_gouraud()'s 32-bit divide
+; per pixel) measured at ~25-30s of *real* wall-clock time under this
+; harness's monitor/checkpoint overhead (VICE evaluates the armed dd00
+; watch on every instruction -- see docs/development-notes.md on
+; monitor overhead), a genuine reflection of the cost this stage exists
+; to make visible, not a bug -- so keeping this section only as long as
+; the margin above is worth is what keeps the whole harness inside
+; run_vice()'s subprocess timeout.
+fill {render_mode_addr:x} {render_mode_addr:x} 2
+
+watch store dd00 dd00
+goto
+goto
+goto
+bsave "{dumps['gouraud_a_screen']}" 0 {BUF_A_SCREEN[0]:x} {BUF_A_SCREEN[1]:x}
+bsave "{dumps['gouraud_a_bitmap']}" 0 {BUF_A_BITMAP[0]:x} {BUF_A_BITMAP[1]:x}
+bsave "{dumps['gouraud_b_screen']}" 0 {BUF_B_SCREEN[0]:x} {BUF_B_SCREEN[1]:x}
+bsave "{dumps['gouraud_b_bitmap']}" 0 {BUF_B_BITMAP[0]:x} {BUF_B_BITMAP[1]:x}
+delete
+
 ; --- Bracket one raster-IRQ handler invocation to measure its cost in
 ; real cycles via the monitor's STOPWATCH counter.
 until {irq_entry:x}
@@ -253,7 +310,12 @@ def run_vice():
         ],
         capture_output=True,
         text=True,
-        timeout=240,
+        # 240s was plenty before MODE_GOURAUD existed; its per-pixel
+        # divide costs ~25-30s of real wall-clock per frame under this
+        # harness's monitor/checkpoint overhead (see the Gouraud
+        # section's comment in generate_vmon()), so the budget needs
+        # headroom for that even with the goto count there kept minimal.
+        timeout=360,
     )
     return result.stdout
 
@@ -353,6 +415,10 @@ def run_harness():
         "flat_b_bitmap": dumps["flat_b_bitmap"].read_bytes(),
         "face_codes_early": dumps["face_codes_early"].read_bytes(),
         "face_codes_later": dumps["face_codes_later"].read_bytes(),
+        "gouraud_a_screen": dumps["gouraud_a_screen"].read_bytes(),
+        "gouraud_a_bitmap": dumps["gouraud_a_bitmap"].read_bytes(),
+        "gouraud_b_screen": dumps["gouraud_b_screen"].read_bytes(),
+        "gouraud_b_bitmap": dumps["gouraud_b_bitmap"].read_bytes(),
         "transcript": transcript,
     }
 
