@@ -131,6 +131,52 @@ of cost):
     comment in vice_harness.py), and run_vice()'s subprocess timeout was
     raised 240s -> 360s to give headroom.
 
+Visual bug found and fixed after the above (2026-09-09): a bright
+diagonal "streak" artifact cutting across faces, initially suspected
+to be an interpolation overflow/wraparound bug. Ruled out empirically,
+not by inspection alone -- a from-scratch Python model of the exact
+fixed-point pipeline (including the 16-bit truncating multiply
+`rotate_vec()` relies on) found zero non-monotonic scanline rows
+across 21760 face-renders spanning the full rotation space, and the
+raw unthresholded gradient (10 debug shade levels, no dithering) was
+perfectly smooth for the specific face that looked wrong on screen.
+The actual cause: `GOURAUD_DITHER_AMPLITUDE` was 3000, but a face's
+on-screen `vertex_dot[]` range varies a lot by orientation (roughly
+1000 to 14500+) -- for a wide-range face the +-3000 transition band
+covered 40%+ of it, a big busy checkerboard swath instead of a thin
+seam. In general, for a per-pixel bias of amplitude A added before a
+threshold at gradient dI/dx, the transition band's on-screen width is
+approximately `2*A / |dI/dx|` -- the smaller the gradient, the wider
+the band, which is why this only showed up badly on some faces/angles
+and not others. Fixed by lowering `GOURAUD_DITHER_AMPLITUDE` to 800
+(confirmed via the same Python model: the band shrinks from dozens of
+columns to a handful).
+
+That fix is a stopgap, not the principled long-term answer: right now
+there's exactly one quantization boundary (the zero crossing between
+MC_FG/MC_FACE_B), so "amplitude relative to face span" was the only
+reference point available. Once ALM (above) adds real shade *steps*,
+`GOURAUD_DITHER_AMPLITUDE` should be re-derived from the width of one
+quantization step (e.g. `shade_step / 3` to `shade_step / 4`) instead
+of picked as an independent constant -- dithering exists to blur one
+quantization boundary, not to stand in for a large fraction of the
+underlying gradient.
+
+Separately (do not try to fix this via the dithering amplitude --
+it's a different mechanism): a visible quad/triangle seam on some
+faces, e.g. the top face at some angles. Root cause: this fills each
+face as one bilinear-ish quad via independent per-edge interpolation
+(`edge_scan_i()`/`fill_row_gouraud()`), not a proper 2-triangle
+barycentric split -- 4 arbitrary corner intensities generally can't
+lie on one plane, so how the quad is implicitly "creased" shows up as
+a seam, most visible when corner intensities differ a lot (seen in the
+wild: -5400/5010/9150/-1260 on one face). The real fix is splitting
+each face into 2 triangles (shared diagonal, matching corner values on
+both sides by construction) with true barycentric interpolation --
+not attempted yet, tracked here as a known Stage 2 limitation rather
+than folded into a future stage number, since it's a correctness
+improvement to the existing approach, not a new shading technique.
+
 DCM (Dynamic Chequerboard Method -- an A/B checkerboard swapped every
 frame) is a documented alternative that tolerates larger luminance
 differences between the mixed pair, at the cost of visible 50Hz

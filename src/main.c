@@ -1116,12 +1116,26 @@ static void light_gouraud_vertices(uint8_t angle_x, uint8_t angle_y) {
 // 2x2 ordered-dither bias, Bayer-ordered (0,2,3,1 quadrants -> evenly
 // spaced bias steps), added to an interpolated vertex_dot[] value
 // before thresholding at zero in gouraud_dither_code(). Turns Stage 1's
-// single hard MC_FG/MC_FACE_B cutoff into a dithered transition band a
-// few thousand dot-units wide (see vertex_dot[]'s comment for that
-// value's ~+-10000 range) instead of one flat boundary -- the "fake
-// extra shades via dithering" approach IMPLEMENTATION_PLAN.md's Stage 2
-// describes, using only the two fill codes MODE_FLAT already has.
-#define GOURAUD_DITHER_AMPLITUDE 3000
+// single hard MC_FG/MC_FACE_B cutoff into a dithered transition band
+// instead of one flat boundary -- the "fake extra shades via
+// dithering" approach IMPLEMENTATION_PLAN.md's Stage 2 describes,
+// using only the two fill codes MODE_FLAT already has.
+//
+// Bug history: this was 3000 initially, which looked like a bright
+// diagonal "streak" artifact cutting across faces -- not an
+// interpolation bug (a from-scratch Python model of this exact
+// fixed-point pipeline found zero non-monotonic rows across 21760
+// face-renders spanning the full rotation space, and the raw
+// unthresholded gradient is perfectly smooth), but a tuning problem: a
+// single face's on-screen vertex_dot[] range varies widely by
+// orientation (a few thousand up to ~14500+, see vertex_dot[]'s
+// comment for the per-vertex range), and at amplitude 3000 the
+// transition band could cover 40%+ of a wide-range face -- a big,
+// visually busy checkerboard swath instead of a thin seam. 800 keeps
+// the band a small fraction of even a narrow-range face while staying
+// visible (confirmed against the same Python model: the transition
+// band shrinks from dozens of columns wide down to a handful).
+#define GOURAUD_DITHER_AMPLITUDE 800
 static const int16_t gouraud_bayer2x2[2][2] = {
     {-GOURAUD_DITHER_AMPLITUDE, GOURAUD_DITHER_AMPLITUDE / 3},
     {GOURAUD_DITHER_AMPLITUDE, -GOURAUD_DITHER_AMPLITUDE / 3},
