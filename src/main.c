@@ -1418,12 +1418,12 @@ static const int16_t gouraud_bayer2x2[2][2] = {
 #define GOURAUD_THRESHOLD 3400
 #define GOURAUD_THRESHOLD_S (GOURAUD_THRESHOLD >> GOURAUD_INTENSITY_SHIFT)
 
-// intensity_s is already shifted by GOURAUD_INTENSITY_SHIFT (see that
-// constant's comment) -- callers never pass a raw vertex_dot[]-scale
-// value here.
-static uint8_t gouraud_dither_code(int16_t intensity_s, uint8_t x, uint8_t y) {
-  int16_t bias = gouraud_bayer2x2[y & 1][x & 1];
-  int16_t biased = intensity_s + bias;
+// biased is intensity_s (already shifted by GOURAUD_INTENSITY_SHIFT,
+// see that constant's comment) plus a gouraud_bayer2x2[] dither bias.
+// Only called from init_gouraud_lut() below, once per table entry at
+// startup -- gouraud_step()'s actual per-pixel hot path looks this
+// result up instead of recomputing it, see gouraud_code_lut's comment.
+static uint8_t gouraud_threshold_code(int16_t biased) {
   if (biased < -GOURAUD_THRESHOLD_S) {
     return MC_FACE_B;
   }
@@ -1433,17 +1433,53 @@ static uint8_t gouraud_dither_code(int16_t intensity_s, uint8_t x, uint8_t y) {
   return MC_BG;
 }
 
+// gouraud_code_lut[]: gouraud_threshold_code(), precomputed once at
+// startup (init_gouraud_lut(), called from main() alongside
+// copy_font()/install_irq()/init_buffers()) instead of every pixel --
+// the two signed multi-byte compares it did disassembled expensively
+// (see docs/development-notes.md's cycle-counter section), and after
+// GOURAUD_INTENSITY_SHIFT's narrowing the input domain is small enough
+// to just tabulate outright.
+//
+// Indexed by (intensity_s + bias) + GOURAUD_LUT_RANGE, the same
+// "biased" value gouraud_threshold_code() thresholds -- one shared
+// table for all 4 Bayer phases, not one table per phase, since the
+// bias is folded into the index instead of selecting a different
+// table (bias is already just one small array lookup, cheap; the
+// compares were the expensive part). GOURAUD_LUT_RANGE must cover
+// every value (intensity_s + bias) can actually take:
+// GOURAUD_INTENSITY_S_MAX (see GOURAUD_INTENSITY_SHIFT's comment;
+// 81, not 80, since a negative intensity_s's arithmetic right shift
+// rounds toward -infinity) plus GOURAUD_DITHER_AMPLITUDE_S's own
+// magnitude (4) -- 85, so 96 leaves working margin. Table is
+// 2*96+1 = 193 bytes; this file's RAM budget is checked by the
+// linker at link time (see src/link.ld's comment), not assumed safe.
+#define GOURAUD_INTENSITY_S_MAX 81
+#define GOURAUD_LUT_RANGE 96
+#define GOURAUD_LUT_SIZE (2 * GOURAUD_LUT_RANGE + 1)
+static uint8_t gouraud_code_lut[GOURAUD_LUT_SIZE];
+
+static void init_gouraud_lut(void) {
+  for (int16_t biased = -GOURAUD_LUT_RANGE; biased <= GOURAUD_LUT_RANGE;
+       biased++) {
+    gouraud_code_lut[biased + GOURAUD_LUT_RANGE] =
+        gouraud_threshold_code(biased);
+  }
+}
+
 // gouraud_step()/gouraud_pack_byte(): fill_row_gouraud()'s per-pixel
 // helpers -- see that function's comment for the overall approach.
 // *intensity_fp is GOURAUD_FRAC_BITS-fractional-bit fixed point in the
 // GOURAUD_INTENSITY_SHIFT-narrowed domain (see that constant's
 // comment) -- a 16-bit DDA, not the original 32-bit one. Advanced by
 // step_fp each call; mc_x/yy identify the pixel for
-// gouraud_dither_code()'s per-pixel Bayer bias, same as before.
+// gouraud_bayer2x2[]'s per-pixel Bayer bias, same as before.
 static uint8_t gouraud_step(int16_t *intensity_fp, int16_t step_fp,
                              uint8_t mc_x, uint8_t yy) {
-  uint8_t code = gouraud_dither_code(
-      (int16_t)(*intensity_fp >> GOURAUD_FRAC_BITS), mc_x, yy);
+  int16_t intensity_s = (int16_t)(*intensity_fp >> GOURAUD_FRAC_BITS);
+  int16_t bias = gouraud_bayer2x2[yy & 1][mc_x & 1];
+  uint8_t code =
+      gouraud_code_lut[(uint8_t)(intensity_s + bias + GOURAUD_LUT_RANGE)];
   *intensity_fp += step_fp;
   return code;
 }
@@ -1837,6 +1873,7 @@ int main(void) {
   copy_font();
   install_irq();
   init_buffers();
+  init_gouraud_lut();
 
   uint8_t has_turbo = detect_u64_turbo();
   if (has_turbo) {

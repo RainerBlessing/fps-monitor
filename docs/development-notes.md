@@ -705,3 +705,35 @@ cost is `(target_cycle - current_cycle) mod 19656` -- a sawtooth that
 depends on exactly which cycle the fill phase happens to finish on,
 not on how much real work happened. Don't compare that bucket
 run-to-run without accounting for this.
+
+**A second follow-up, and a real limitation of this whole
+STOPWATCH-bracketing technique**: replacing `gouraud_dither_code()`'s
+two signed compares with one `gouraud_code_lut[]` indexed load (see
+that array's comment) was re-profiled the same way -- and came back
+*worse* (fill cost 111,002 -> 121,173 cycles), which looked like a
+real regression until `rotate_and_project()`'s own bracket, unchanged
+source code between the two builds, also came back different (394 vs
+544 cycles -- a genuine ~40% swing on code that wasn't touched). That
+rules out a real regression and points at the actual cause: `-Os`'s
+whole-program register allocation (which llvm-mos "imaginary
+register", $02-$25, each temporary gets -- see the imaginary-register
+section above) can shift for a function when *unrelated* code changes
+elsewhere in the same translation unit, changing its cycle cost by a
+similar margin to the effect being measured. STOPWATCH-bracketing two
+different *builds* is reliable for large effects (the original 32-bit
+DDA fix, ~27% and up) but isn't trustworthy at the 10-30% scale
+without also sanity-checking an unrelated, unchanged bracket in the
+same run -- if that one moved too, the comparison is confounded and a
+different method is needed.
+
+**What settled it instead**: direct disassembly, which is exact and
+build-local (no cross-build confound possible). `gouraud_pack_byte()`
+-- by this point handling all 4 pixels' `gouraud_step()` logic inlined,
+not via calls -- shrank from 480 bytes (DDA-only) to 255 bytes
+(DDA+LUT), and the signed-compare instruction pattern
+(`cpx`/`sbc`/`bvc`/`eor #$80`) that appeared 4 times in the DDA-only
+version doesn't appear anywhere in the DDA+LUT version at all -- fully
+eliminated, replaced by one `lda gouraud_code_lut,x` per pixel. A
+~47% code-size reduction with the known-expensive instruction pattern
+completely gone is strong, build-independent evidence of a real win,
+even without a trustworthy STOPWATCH number to quote alongside it.
