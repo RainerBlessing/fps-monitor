@@ -149,7 +149,8 @@ static const uint16_t row_offset[25] = {
 // for a 2-bit color *code* per pixel instead of 1. All 4 codes are
 // used, and -- this is the key design choice -- all 4 are given a
 // single FIXED meaning for the program's entire lifetime (or for as
-// long as the current render mode is active), never a per-cell one:
+// long as the current render mode is active), never a per-cell one.
+// For MODE_WIREFRAME/MODE_FLAT:
 //   code 00 -> VIC.bgcolor0 ($D021): the screen background, always
 //              SCREEN_BG_COLOR. Global register, not bank-switched,
 //              but that's fine: it's a true constant, never needs to
@@ -169,10 +170,24 @@ static const uint16_t row_offset[25] = {
 //              needs to *differ* between buffers can't safely live
 //              here without a shadow-copy-at-flip scheme this demo
 //              doesn't have. But the outline color (WIREFRAME_LINE_COLOR)
-//              never needs to differ between buffers or frames -- it's
-//              a true constant, exactly like VIC.bgcolor0 -- so it's
-//              safe to set once in enable_bitmap_display() and never
-//              touch again, same reasoning as code 00.
+//              never needs to differ between buffers or frames within
+//              wireframe/flat -- it's a true constant there, exactly
+//              like VIC.bgcolor0 -- so main()'s loop only ever rewrites
+//              it on an actual render_mode change (color_ram_mode, see
+//              that global's comment), not every frame; the initial
+//              WIREFRAME_LINE_COLOR fill in enable_bitmap_display() is
+//              just that same logic's starting point.
+//
+// MODE_GOURAUD reassigns all four -- see GOURAUD_SHADE_LO's comment for
+// why: code 00 (VIC.bgcolor0) becomes the ALM-alternated slot instead
+// of background (a raster IRQ flips it between GOURAUD_ALM_COLOR_A/B
+// while scanning the cube's rows, see IMPLEMENTATION_PLAN.md's ALM
+// section), so background moves to code 01 (GOURAUD_SCREEN_COLOR's high
+// nibble) to get out of its way; code 10 is the darkest static shade
+// (GOURAUD_SHADE_LO); code 11 (color RAM) is the brightest static shade
+// (GOURAUD_SHADE_HI) instead of an outline color -- MODE_GOURAUD draws
+// no face outlines (see draw_faces_core()). gouraud_dither_code() picks
+// among these three (two static + one ALM-dynamic) per pixel.
 //
 // Because codes 01/10 mean the same *fixed* color everywhere rather
 // than something fill_row() decides per cell, two adjacent faces with
@@ -192,10 +207,16 @@ static const uint16_t row_offset[25] = {
 // byte, MSB-first) turn "byte" into "byte with pixel `pos` set to code
 // c": byte = (byte & mc_clear_mask[pos]) | (c << mc_shift[pos]) -- see
 // the MC_WRITE macro below, which is that expression itself.
-#define MC_BG 0
-#define MC_FG 1      // wireframe line color; flat mode's FLAT_FACE_COLOR_A
-#define MC_FACE_B 2  // flat mode's FLAT_FACE_COLOR_B; unused in wireframe
-#define MC_OUTLINE 3 // flat mode's face-boundary line; unused in wireframe
+#define MC_BG 0      // background in wireframe/flat; MODE_GOURAUD's
+                     // ALM-alternated slot instead (see this block's
+                     // MODE_GOURAUD paragraph above)
+#define MC_FG 1      // wireframe line color; flat mode's FLAT_FACE_COLOR_A;
+                     // MODE_GOURAUD's background (GOURAUD_SCREEN_COLOR)
+#define MC_FACE_B 2  // flat mode's FLAT_FACE_COLOR_B; unused in wireframe;
+                     // MODE_GOURAUD's darkest static shade (GOURAUD_SHADE_LO)
+#define MC_OUTLINE 3 // flat mode's face-boundary line; unused in wireframe;
+                     // MODE_GOURAUD's brightest static shade (GOURAUD_SHADE_HI),
+                     // not an outline there
 static const uint8_t mc_clear_mask[4] = {0x3f, 0xcf, 0xf3, 0xfc};
 static const uint8_t mc_shift[4] = {6, 4, 2, 0};
 
@@ -267,12 +288,37 @@ static const uint8_t cube_faces[6][4] = {
 // here instead of a hunt through memset()/array calls below. Values
 // are standard C64 palette indices from c64.h (COLOR_BLACK=0 ..
 // COLOR_GRAY3=15).
-#define SCREEN_BG_COLOR COLOR_WHITE          // code 00, screen-wide (VIC.bgcolor0)
+#define SCREEN_BG_COLOR COLOR_WHITE          // wireframe/flat's code 00
+                                              // (VIC.bgcolor0); MODE_GOURAUD
+                                              // moves background to code 01
+                                              // instead -- see GOURAUD_*
+                                              // below and MC_BG's comment.
 #define WIREFRAME_LINE_COLOR COLOR_BLACK     // wireframe's code 01; flat mode's
                                               // outline, code 11 (color RAM)
 #define FLAT_FACE_COLOR_A COLOR_LIGHTBLUE    // flat mode's code 01: lit faces
                                               // (see light_faces())
 #define FLAT_FACE_COLOR_B COLOR_BLUE         // flat mode's code 10: unlit faces
+
+// MODE_GOURAUD's own palette -- deliberately NOT FLAT_FACE_COLOR_A/B, and
+// deliberately reassigns what each pixel code means (see MC_BG's comment
+// for the full reasoning): code 00 (VIC.bgcolor0) is freed up from
+// "background" to become the ALM-alternated slot (Stage 2's ALM step,
+// IMPLEMENTATION_PLAN.md), so background moves to code 01 instead, and
+// code 11 (color RAM, MODE_FLAT's outline) becomes a third static shade
+// instead of an outline -- MODE_GOURAUD draws no face outlines.
+//
+// GOURAUD_ALM_COLOR_A/B: real signal-level PAL luminance blend (see
+// IMPLEMENTATION_PLAN.md Stage 2's ALM section), not just a visually
+// similar pair -- picked from the actual Colodore palette RGB values
+// (vice's data/C64/colodore.vpl, a hardware-calibrated palette), not
+// recalled from memory: computing 0.299R+0.587G+0.114B for all 16 C64
+// colors and ranking every pair by luma delta found COLOR_GRAY2/
+// COLOR_LIGHTBLUE the closest of all 120 possible pairs (delta 1.13,
+// lumas 120.0/118.9) -- confirmed by measurement, not assumed.
+#define GOURAUD_SHADE_LO COLOR_BLUE       // code 10: darkest static shade
+#define GOURAUD_ALM_COLOR_A COLOR_GRAY2   // code 00: ALM pair, side A
+#define GOURAUD_ALM_COLOR_B COLOR_LIGHTBLUE // code 00: ALM pair, side B
+#define GOURAUD_SHADE_HI COLOR_CYAN       // code 11: brightest static shade
 
 // The uniform screen-RAM byte a buffer's 1000 cells all get set to,
 // picked by render_mode and applied only once per mode transition (see
@@ -288,8 +334,13 @@ static const uint8_t cube_faces[6][4] = {
 //     nibble (code 01), FLAT_FACE_COLOR_B in the low nibble (code 10)
 //     -- see fill_face()'s `code` parameter for which of the two a
 //     given face's fill actually draws with.
+//   GOURAUD_SCREEN_COLOR (Gouraud dithering): SCREEN_BG_COLOR in the
+//     high nibble (code 01 -- background moved here, see GOURAUD_SHADE_LO's
+//     comment), GOURAUD_SHADE_LO in the low nibble (code 10, the
+//     darkest of the three shading tones -- see gouraud_dither_code()).
 #define DEFAULT_SCREEN_COLOR ((WIREFRAME_LINE_COLOR << 4) | SCREEN_BG_COLOR)
 #define FLAT_SCREEN_COLOR ((FLAT_FACE_COLOR_A << 4) | FLAT_FACE_COLOR_B)
+#define GOURAUD_SCREEN_COLOR ((SCREEN_BG_COLOR << 4) | GOURAUD_SHADE_LO)
 
 // Which of the two flat-shading pixel codes (MC_FG or MC_FACE_B) each
 // physical face fills with -- so which of the two fixed colors
@@ -398,7 +449,11 @@ static volatile uint8_t *back_screen;
 // same two fixed fill colors as MODE_FLAT (FLAT_SCREEN_COLOR), but
 // face_pixel_code[]'s one-code-per-face choice is replaced by a
 // per-pixel dithered choice between them (see fill_row_gouraud()).
-enum { MODE_WIREFRAME = 0, MODE_FLAT = 1, MODE_GOURAUD = 2 };
+// MODE_ALM_TEST ('4' key): TEMPORARY diagnostic mode, not part of the
+// shipped demo -- see draw_alm_test_pattern()'s comment. Kept as a
+// real mode (not a separate debug build) so it's reachable live in a
+// running VICE window without a rebuild-per-look-around cycle.
+enum { MODE_WIREFRAME = 0, MODE_FLAT = 1, MODE_GOURAUD = 2, MODE_ALM_TEST = 3 };
 static uint8_t render_mode = MODE_WIREFRAME;
 
 // Tracks which mode each buffer's screen RAM is currently set up for,
@@ -409,6 +464,14 @@ static uint8_t render_mode = MODE_WIREFRAME;
 // once it's set (see back_screen's comment). Starts at MODE_WIREFRAME,
 // matching init_buffers()'s DEFAULT_SCREEN_COLOR fill for both buffers.
 static uint8_t buf_mode[2] = {MODE_WIREFRAME, MODE_WIREFRAME};
+
+// Tracks what color RAM ($D800, code 11) is currently set up for.
+// Unlike buf_mode[], this is a single flag, not one per buffer: color
+// RAM isn't bank-switched (see mc_clear_mask's comment on code 11), so
+// there's only one physical copy to track regardless of which buffer
+// is being drawn. Starts at MODE_WIREFRAME, matching
+// enable_bitmap_display()'s initial WIREFRAME_LINE_COLOR fill.
+static uint8_t color_ram_mode = MODE_WIREFRAME;
 
 // FPS/MHz HUD, drawn in the top-left corner of the bitmap. Every cube
 // vertex stays within ~95px of screen center (see plot_set's comment),
@@ -519,6 +582,71 @@ static void wait_raster(uint8_t line) {
 static volatile uint8_t raster_ticks = 0;
 static volatile uint8_t second_flag = 0;
 
+// ALM raster-IRQ state machine (Stage 2's ALM step, IMPLEMENTATION_PLAN.md)
+// -- ONE raster IRQ chain services both the once-per-frame timer tick
+// above and, only while MODE_GOURAUD is being displayed, a chained
+// per-scanline sequence that alternates VIC.bgcolor0 between
+// GOURAUD_ALM_COLOR_A/B across the currently-displayed frame's cube
+// rows. Not two independent IRQ systems -- one state machine with the
+// frame-start tick as its entry point (see irq_handler()): every
+// firing starts at RASTER_FRAME_START (raster line 0), and only
+// chains into RASTER_ALM_LINE when ALM_ACTIVE says this frame needs
+// it, returning to RASTER_FRAME_START once the chain reaches
+// ALM_YMAX.
+enum { RASTER_FRAME_START = 0, RASTER_ALM_LINE = 1 };
+
+// Fixed addresses in the same unused BUF_A_SCREEN/BUF_A_BITMAP gap
+// SCAN_XMIN etc. use (see that macro's comment for the full
+// reasoning/layout) -- NOT plain `static volatile uint8_t` like an
+// earlier draft had. Bug history: with that draft, the compiler placed
+// ALM_YMIN (only that one -- `nm -n` showed it, uniquely among these
+// six, landing at zero page $33) into its own automatic "extra zero
+// page" allocation pool, the same one it reuses for *unrelated*
+// functions' transient scratch storage (e.g. inside memset()) on the
+// assumption that two pieces of code never active "at the same time"
+// can safely share a slot -- an assumption that only holds for normal
+// synchronous call/return control flow, not for a variable ALSO
+// written from an asynchronously-firing interrupt handler. The result:
+// while MODE_GOURAUD's ALM chain was firing during main()'s *own*
+// frame draw (not even the frame ALM_YMIN belonged to), an interrupt
+// landing mid-memset() intermittently corrupted that memset's own
+// scratch use of the same zero-page slot, causing it to skip large
+// chunks of the buffer -- diagnosed via the same "dump memory after
+// each individual goto" technique as SCAN_XMIN's bug (see that
+// comment): buffer B's screen RAM was perfectly correct right after
+// its own draw, then partially reverted to stale bytes purely from
+// buffer A's *next* frame executing, with no code path that should
+// ever touch buffer B at all. Explicit fixed addresses, like
+// SCAN_XMIN, sidestep the compiler's automatic allocator (and its
+// blind spot for interrupts) entirely -- not just for ALM_YMIN, but
+// for all six of these, since nothing today stops a future rebuild
+// from picking a different one to zero-page-optimize instead.
+//
+// RASTER_PHASE/ALM_NEXT_COLOR/ALM_LINE are irq_handler()-internal
+// state -- see that function's comment on why it can have no locals
+// at all, not just none needing a stack frame. ALM_ACTIVE/ALM_YMIN/
+// ALM_YMAX are set by main() right after the buffer flip (CIA2.pra
+// write), inside a SEI()/CLI() pair (see that call site) so
+// irq_handler() never sees a torn combination -- these describe the
+// frame that is *about to be scanned out*, matching what the IRQ will
+// actually service next, not whatever's still mid-draw in the back
+// buffer. ALM_YMIN/ALM_YMAX come from the full 8-vertex screen-space
+// bounding box (see main()'s loop), not per-visible-face -- a safe
+// over-approximation: a few extra armed-but-empty ALM lines above/
+// below the true silhouette just alternate bgcolor0 where no code-00
+// pixel exists, harmless (see this file's MODE_GOURAUD palette comment
+// near MC_BG for why background is never code 00 there).
+// ALM_NEXT_COLOR: which of GOURAUD_ALM_COLOR_A/B the *next* ALM line
+// firing writes -- toggled every firing, so consecutive raster lines
+// alternate (the actual ALM effect). ALM_LINE: this firing's current
+// raster line, read once via VIC.rasterline.
+#define RASTER_PHASE (*(volatile uint8_t *)0x4a40)
+#define ALM_ACTIVE (*(volatile uint8_t *)0x4a41)
+#define ALM_YMIN (*(volatile uint8_t *)0x4a42)
+#define ALM_YMAX (*(volatile uint8_t *)0x4a43)
+#define ALM_NEXT_COLOR (*(volatile uint8_t *)0x4a44)
+#define ALM_LINE (*(volatile uint8_t *)0x4a45)
+
 // Installed at the soft IRQ vector ($0314/$0315). By the time this
 // runs, the Kernal's IRQ entry stub ($FF48) has already pushed A/X/Y
 // onto the stack, so it must NOT use a plain RTI/RTS: it has to finish
@@ -527,13 +655,113 @@ static volatile uint8_t second_flag = 0;
 // on plain globals -- this only stays safe because the function has
 // no locals/calls that would need a stack frame, so the compiler
 // never emits a prologue to unwind.
+//
+// RASTER_ALM_LINE's bgcolor0 write always happens first thing, before
+// anything else in that branch, and nothing later in the *same* call
+// ever writes it again -- an earlier draft restored SCREEN_BG_COLOR
+// immediately once ALM_LINE reached ALM_YMAX, in the same call that
+// had just written that final line's ALM_NEXT_COLOR, which clobbered
+// it before the beam had advanced -- the last ALM line would never
+// actually show its intended color. Fixed by only ever restoring
+// SCREEN_BG_COLOR from the *next* RASTER_FRAME_START firing (a whole
+// frame later, once the chain has genuinely finished, not the instant
+// it decides to stop) -- see the ALM_ACTIVE-false branch below. Costs
+// one extra, otherwise-harmless bgcolor0 write per frame in
+// wireframe/flat mode (idempotent: it's already SCREEN_BG_COLOR
+// there), traded for correctness of MODE_GOURAUD's actual last line.
+//
+// Bug history -- the actual one that mattered: this function's own
+// compiled body can, and did, corrupt an in-progress memset() call
+// running elsewhere in the program at the moment this IRQ happens to
+// fire. Root cause: llvm-mos keeps a small pool of "imaginary
+// registers" in zero page ($02-$25, see mos-platform's imag-regs.ld)
+// that the compiler freely uses as scratch for ANY expression that
+// needs a temp -- including the SDK's own memset()/memcpy(), which use
+// $04/$05 as their live destination-pointer low/high byte while a copy
+// loop is running (confirmed by disassembling __memset: `sta ($4),y`).
+// This function's ALM_LINE >= ALM_YMAX comparison also got compiled to
+// use $04 as scratch (confirmed by disassembling several rephrasings
+// of that exact comparison -- an 8-bit ">=" between two memory values
+// reliably picks $04 in this compiler, regardless of how the operands
+// are declared). Neither usage is wrong on its own -- the compiler's
+// register allocator assumes normal synchronous call/return control
+// flow, where two pieces of code that are never "active" at the same
+// time can safely share a scratch slot. That assumption doesn't hold
+// for a handler that can fire in the middle of literally anything
+// else, including a live memset() call: a store to $04 here silently
+// overwrote that call's destination-pointer low byte, so it resumed
+// writing to a near-random address for the rest of its loop --
+// diagnosed via the same "dump memory between individual gotos"
+// technique as SCAN_XMIN's bug (see that macro's comment): buffer B's
+// screen RAM was perfectly correct right after its own draw, then
+// partially reverted to buffer A's bitmap-clear byte (0x55) purely
+// from buffer A's *next* frame executing its own memset() -- with no
+// code path that should ever touch buffer B at all.
+//
+// Fixed by saving/restoring the *entire* imaginary-register pool
+// around this whole function, not just $04/$05 -- deliberately more
+// than today's known-necessary minimum: a future edit to this
+// function's body could get a different comparison or expression
+// allocated to a different imaginary register, and there would be no
+// compile-time signal that it needs the same protection. This is what
+// `__attribute__((interrupt))` does automatically on this target
+// (confirmed by inspecting its generated prologue), but that attribute
+// also pushes A/X/Y again and expects to end in a plain RTI, which
+// conflicts with the Kernal-stub calling convention this function
+// already has to use -- so it's done by hand here instead, for exactly
+// the zero-page range and nothing else.
+// $02-$25 (36 bytes: __rc0 through __rc31, see imag-regs.ld) -- kept
+// as a literal range rather than symbolic __rc0/__rc31 references,
+// matching this file's existing inline-asm style (e.g. install_irq()'s
+// "sta $0314"/"sta $0315") of hardcoded addresses over named operands.
 void irq_handler(void) {
+  asm volatile("ldx #0\n\t"
+               "1:\n\t"
+               "lda $02,x\n\t"
+               "pha\n\t"
+               "inx\n\t"
+               "cpx #36\n\t"
+               "bne 1b\n\t"
+               ::: "memory");
+
   VIC.irr = 0xff; // ack VIC-II interrupt latch
-  raster_ticks++;
-  if (raster_ticks >= 50) { // 50 raster IRQs = 1 second (PAL)
-    raster_ticks = 0;
-    second_flag = 1;
+  if (RASTER_PHASE == RASTER_FRAME_START) {
+    raster_ticks++;
+    if (raster_ticks >= 50) { // 50 raster IRQs = 1 second (PAL)
+      raster_ticks = 0;
+      second_flag = 1;
+    }
+    if (ALM_ACTIVE) {
+      ALM_NEXT_COLOR = GOURAUD_ALM_COLOR_A;
+      VIC.rasterline = ALM_YMIN;
+      RASTER_PHASE = RASTER_ALM_LINE;
+    } else {
+      VIC.bgcolor0 = SCREEN_BG_COLOR;
+    }
+  } else { // RASTER_ALM_LINE
+    VIC.bgcolor0 = ALM_NEXT_COLOR;
+    ALM_LINE = VIC.rasterline;
+    if (ALM_LINE >= ALM_YMAX) {
+      VIC.rasterline = 0;
+      RASTER_PHASE = RASTER_FRAME_START;
+    } else {
+      ALM_NEXT_COLOR = (ALM_NEXT_COLOR == GOURAUD_ALM_COLOR_A)
+                            ? GOURAUD_ALM_COLOR_B
+                            : GOURAUD_ALM_COLOR_A;
+      VIC.rasterline = ALM_LINE + 1;
+    }
   }
+  // Restore in reverse order (LIFO): the push loop above wrote $02
+  // first and $25 last, so $25 is on top of the stack and must come
+  // off first.
+  asm volatile("ldx #36\n\t"
+               "2:\n\t"
+               "dex\n\t"
+               "pla\n\t"
+               "sta $02,x\n\t"
+               "cpx #0\n\t"
+               "bne 2b\n\t"
+               ::: "memory");
   asm volatile("jmp $ea81\n\t" ::: "memory");
 }
 
@@ -542,6 +770,19 @@ static void install_irq(void) {
   uint8_t hi = (uint8_t)(((uint16_t)irq_handler >> 8) & 0x00ff);
 
   SEI();
+
+  // RASTER_PHASE/ALM_ACTIVE live at fixed addresses outside linker-
+  // managed BSS (see that macro's comment), so unlike a normal static
+  // they are NOT zero-initialized by the C runtime -- without this,
+  // irq_handler()'s very first firing could read leftover boot-time
+  // RAM content (BASIC/KERNAL workspace from before this program had
+  // control) as a bogus phase/active value. Done before VIC.imr enables
+  // the raster IRQ below, so it's always set before the handler can
+  // possibly run.
+  RASTER_PHASE = RASTER_FRAME_START;
+  ALM_ACTIVE = 0;
+  ALM_YMIN = 0;
+  ALM_YMAX = 0;
 
   VIC.ctrl1 &= ~0x80; // raster compare bit 8 = 0
   VIC.rasterline = 0; // compare at line 0
@@ -630,6 +871,21 @@ static void poll_turbo_keys(uint8_t *speed) {
 // over the threshold).
 #define MIN_TURBO_SPEED_INDEX 7
 
+// U64_SPEED's top index -- deliberately "the maximum index", not a
+// hardcoded MHz target: $D031 takes a plain 4-bit index on either
+// board, and index 15 is already whichever board's own real maximum
+// (48MHz on a U64, 64MHz on an Elite-II per u64_mhz_table's comment)
+// without the program needing to tell them apart, which it can't (see
+// detect_u64_turbo()'s comment). MODE_GOURAUD's ALM raster IRQ chain
+// (IMPLEMENTATION_PLAN.md's ALM step) needs this, not just
+// MIN_TURBO_SPEED_INDEX: it re-arms a chained raster compare and
+// writes VIC.bgcolor0 on every scanline the cube covers, going through
+// the same Kernal-vectored IRQ entry/exit as the once-per-frame timer
+// IRQ -- fine at 1x (only fires once/frame there), but that per-line
+// overhead needs real headroom once it fires ~150-200 times/frame, and
+// only maximum turbo reliably provides it.
+#define MAX_TURBO_SPEED_INDEX 15
+
 // Direct keyboard matrix scan for '1' (wireframe), '2' (flat shading)
 // and '3' (Gouraud dithering, MODE_GOURAUD), same edge-triggered
 // approach as poll_turbo_keys() and for the same reason (one physical
@@ -660,16 +916,21 @@ static void poll_mode_keys(uint8_t *mode, uint8_t has_turbo, uint8_t *speed) {
   static uint8_t one_was_down = 0;
   static uint8_t two_was_down = 0;
   static uint8_t three_was_down = 0;
+  static uint8_t four_was_down = 0;
 
   CIA1.pra = 0x7f; // select column PA7 only
   uint8_t rows7 = CIA1.prb;
-  CIA1.pra = 0xfd; // select column PA1 only ('3')
+  CIA1.pra = 0xfd; // select column PA1 only ('3'/'4')
   uint8_t rows1 = CIA1.prb;
   CIA1.pra = 0xff; // deselect
 
   uint8_t one_down = !(rows7 & 0x01);   // '1' (PB0, column PA7)
   uint8_t two_down = !(rows7 & 0x08);   // '2' (PB3, column PA7)
   uint8_t three_down = !(rows1 & 0x01); // '3' (PB0, column PA1)
+  // '4' shares column PA1 with '3' (data/C64/gtk3_sym.vkm: "4 1 3 0"),
+  // so it's read from the same rows1 select above -- no extra CIA1
+  // column-select cycle needed.
+  uint8_t four_down = !(rows1 & 0x08); // '4' (PB3, column PA1)
 
   // Independent ifs, not if/else-if: with else-if, two of these edging
   // down in the very same polled frame (a real possibility, not just a
@@ -693,16 +954,30 @@ static void poll_mode_keys(uint8_t *mode, uint8_t has_turbo, uint8_t *speed) {
     *mode = MODE_FLAT;
   }
   if (three_down && !three_was_down && has_turbo) {
-    if (*speed < MIN_TURBO_SPEED_INDEX) {
-      *speed = MIN_TURBO_SPEED_INDEX;
+    // MAX_TURBO_SPEED_INDEX, not MIN_TURBO_SPEED_INDEX like '2' -- see
+    // that #define's comment: MODE_GOURAUD's ALM raster IRQ chain
+    // needs the extra headroom.
+    if (*speed < MAX_TURBO_SPEED_INDEX) {
+      *speed = MAX_TURBO_SPEED_INDEX;
       U64_SPEED = *speed;
     }
     *mode = MODE_GOURAUD;
+  }
+  if (four_down && !four_was_down && has_turbo) {
+    // MODE_ALM_TEST -- TEMPORARY diagnostic mode, see
+    // draw_alm_test_pattern()'s comment. Same speed requirement as
+    // MODE_GOURAUD: it's the identical ALM raster-IRQ chain.
+    if (*speed < MAX_TURBO_SPEED_INDEX) {
+      *speed = MAX_TURBO_SPEED_INDEX;
+      U64_SPEED = *speed;
+    }
+    *mode = MODE_ALM_TEST;
   }
 
   one_was_down = one_down;
   two_was_down = two_down;
   three_was_down = three_down;
+  four_was_down = four_down;
 }
 
 // Clears both buffers while the VIC is still showing the normal text
@@ -1115,13 +1390,13 @@ static void light_gouraud_vertices(uint8_t angle_x, uint8_t angle_y) {
 
 // 2x2 ordered-dither bias, Bayer-ordered (0,2,3,1 quadrants -> evenly
 // spaced bias steps), added to an interpolated vertex_dot[] value
-// before thresholding at zero in gouraud_dither_code(). Turns Stage 1's
-// single hard MC_FG/MC_FACE_B cutoff into a dithered transition band
-// instead of one flat boundary -- the "fake extra shades via
-// dithering" approach IMPLEMENTATION_PLAN.md's Stage 2 describes,
-// using only the two fill codes MODE_FLAT already has.
+// before thresholding in gouraud_dither_code(). Turns each hard cutoff
+// into a dithered transition band instead of one flat boundary -- the
+// "fake extra shades via dithering" approach IMPLEMENTATION_PLAN.md's
+// Stage 2 describes.
 //
-// Bug history: this was 3000 initially, which looked like a bright
+// Bug history: this was 3000 initially (back when there was only one
+// threshold, at zero, between two codes), which looked like a bright
 // diagonal "streak" artifact cutting across faces -- not an
 // interpolation bug (a from-scratch Python model of this exact
 // fixed-point pipeline found zero non-monotonic rows across 21760
@@ -1135,15 +1410,40 @@ static void light_gouraud_vertices(uint8_t angle_x, uint8_t angle_y) {
 // the band a small fraction of even a narrow-range face while staying
 // visible (confirmed against the same Python model: the transition
 // band shrinks from dozens of columns wide down to a handful).
-#define GOURAUD_DITHER_AMPLITUDE 800
+//
+// Lowered again, 800 -> 550, after ALM's imaginary-register bug was
+// fixed and the transition zones became visually judgeable for the
+// first time (see IMPLEMENTATION_PLAN.md's Stage 2 note): with ALM
+// actually blending the middle zone, the dithered bands on either side
+// of it read as legitimate Bayer dithering between shade steps, not an
+// error -- but wider than needed for a less texture-heavy look,
+// particularly on the boundary next to GOURAUD_SHADE_HI.
+#define GOURAUD_DITHER_AMPLITUDE 550
 static const int16_t gouraud_bayer2x2[2][2] = {
     {-GOURAUD_DITHER_AMPLITUDE, GOURAUD_DITHER_AMPLITUDE / 3},
     {GOURAUD_DITHER_AMPLITUDE, -GOURAUD_DITHER_AMPLITUDE / 3},
 };
 
+// Two quantization boundaries split vertex_dot[]'s ~+-10279 range (see
+// that array's comment) into three zones, roughly thirds so no single
+// zone dominates: MC_FACE_B (GOURAUD_SHADE_LO) below -GOURAUD_THRESHOLD,
+// MC_OUTLINE (GOURAUD_SHADE_HI) above +GOURAUD_THRESHOLD, MC_BG (the
+// ALM pair, see this file's MODE_GOURAUD palette comment near MC_BG)
+// in between. Both boundaries reuse the same per-pixel dither bias --
+// they're independent thresholds on one continuous value, not two
+// unrelated comparisons that could disagree over a pixel's color.
+#define GOURAUD_THRESHOLD 3400
+
 static uint8_t gouraud_dither_code(int16_t intensity, uint8_t x, uint8_t y) {
   int16_t bias = gouraud_bayer2x2[y & 1][x & 1];
-  return (intensity + bias) > 0 ? MC_FG : MC_FACE_B;
+  int16_t biased = intensity + bias;
+  if (biased < -GOURAUD_THRESHOLD) {
+    return MC_FACE_B;
+  }
+  if (biased > GOURAUD_THRESHOLD) {
+    return MC_OUTLINE;
+  }
+  return MC_BG;
 }
 
 // Per-pixel dithered fill for MODE_GOURAUD -- fill_row()'s byte-batched
@@ -1338,14 +1638,16 @@ static void fill_face_gouraud(const uint8_t *idx) {
 
 // Shared frame logic behind draw_faces_flat()/draw_faces_gouraud():
 // cull, fill each front-facing face (fill_face()+face_pixel_code[] for
-// flat, fill_face_gouraud() for gouraud), then outline all of them.
-// For a convex shape under orthographic projection with correct
-// culling, the visible faces (up to 3 of the cube's 6) tile the
-// silhouette without overlapping each other's interior -- no
-// depth/painter's-algorithm sort needed. The outline pass runs only
-// after every fill above is done (not interleaved per-face), so a
-// later face's fill can never paint back over an earlier face's
-// already-stamped outline.
+// flat, fill_face_gouraud() for gouraud), then outline all of them --
+// flat only: MODE_GOURAUD has no spare pixel code left for an outline
+// (color RAM/code 11 is GOURAUD_SHADE_HI there, see this file's
+// MODE_GOURAUD palette comment near MC_BG), so it draws none. For a
+// convex shape under orthographic projection with correct culling, the
+// visible faces (up to 3 of the cube's 6) tile the silhouette without
+// overlapping each other's interior -- no depth/painter's-algorithm
+// sort needed. The outline pass (flat mode) runs only after every fill
+// above is done (not interleaved per-face), so a later face's fill can
+// never paint back over an earlier face's already-stamped outline.
 static void draw_faces_core(uint8_t gouraud) {
   uint8_t visible[6];
 
@@ -1358,6 +1660,10 @@ static void draw_faces_core(uint8_t gouraud) {
         fill_face(cube_faces[f], face_pixel_code[f]);
       }
     }
+  }
+
+  if (gouraud) {
+    return;
   }
 
   for (uint8_t f = 0; f < 6; f++) {
@@ -1378,6 +1684,48 @@ static void draw_faces_flat(void) {
 
 static void draw_faces_gouraud(void) {
   draw_faces_core(1);
+}
+
+// MODE_ALM_TEST's y-range for the ALM chain -- clear of the HUD glyphs
+// (top-left corner, cell rows 0-2, i.e. y 0-23, see font_glyphs'
+// comment) with margin.
+#define ALM_TEST_YMIN 30
+#define ALM_TEST_YMAX 169
+
+// TEMPORARY diagnostic pattern (Stage 2 ALM tuning, IMPLEMENTATION_PLAN.md)
+// -- added after the first real ALM render looked like visible
+// horizontal A/B stripes rather than a blended intermediate tone, to
+// separate two possible causes (the GOURAUD_ALM_COLOR_A/B pair itself
+// being too far apart in luminance, vs. digital/HDMI output simply
+// not doing the PAL chroma-delay-line blending the effect depends on)
+// from "something's wrong with fill_row_gouraud()'s actual shading" --
+// a controlled side-by-side comparison isolates the ALM mechanism from
+// the rest of the renderer entirely.
+//
+// Three vertical bands, roughly a third of the 320-wide logical screen
+// each: left is GOURAUD_ALM_COLOR_A held *solid* (code 01, a normal
+// fixed screen-RAM color, immune to $D021), middle is code 00 -- the
+// exact same pixel code MODE_GOURAUD's own middle shading zone uses,
+// so its color comes from irq_handler()'s ALM chain exactly as it
+// would in a real frame, unmodified -- right is GOURAUD_ALM_COLOR_B
+// held solid (code 10). The visual question this answers: does the
+// middle band read as a smooth, blended step between the left and
+// right bands, or as two visibly separate colors striped together? To
+// try a different pair, edit GOURAUD_ALM_COLOR_A/B above and rebuild
+// -- this always reflects whatever they're currently set to (the same
+// pair MODE_GOURAUD itself uses), not a separate test-only pair, so
+// tuning here directly tunes the real thing.
+//
+// fill_row() (not a new pixel loop) does the actual writing -- it
+// already does exactly "solid code across an x-span, one row" and is
+// long since proven correct; no reason to duplicate or risk that logic
+// for a temporary diagnostic.
+static void draw_alm_test_pattern(void) {
+  for (int16_t y = ALM_TEST_YMIN; y <= ALM_TEST_YMAX; y++) {
+    fill_row(y, 0, 105, MC_FG);     // solid GOURAUD_ALM_COLOR_A
+    fill_row(y, 106, 213, MC_BG);   // ALM-alternating (irq_handler())
+    fill_row(y, 214, 319, MC_FACE_B); // solid GOURAUD_ALM_COLOR_B
+  }
 }
 
 int main(void) {
@@ -1422,24 +1770,94 @@ int main(void) {
     // Draw the next frame entirely into the buffer that is currently
     // NOT on screen. It starts fully cleared every time, so the cube
     // and HUD both need a full redraw every frame -- there's no
-    // previous content to erase or preserve.
+    // previous content to erase or preserve. MODE_GOURAUD clears to
+    // all-code-01 (mc_fill_byte[MC_FG]) instead of all-code-00: code 00
+    // is its ALM slot, not background there (see this file's
+    // MODE_GOURAUD palette comment near MC_BG), so the "untouched"
+    // state has to be the code that actually means background in that
+    // mode, or every background pixel would show raw, un-alternated
+    // ALM color.
     uint8_t next_buf = 1 - display_buf;
     back_bitmap = bitmap_bufs[next_buf];
     back_screen = screen_bufs[next_buf];
-    memset((void *)back_bitmap, 0x00, 8000);
+    // MODE_ALM_TEST needs the same all-code-01 clear as MODE_GOURAUD,
+    // for the same reason: its bands don't cover the full 200 lines
+    // (see ALM_TEST_YMIN/YMAX), so the untouched margins above/below
+    // them must default to a code that's immune to $D021, not
+    // code 00 -- ALM_ACTIVE is unconditionally true for this whole
+    // mode (see draw_alm_test_pattern()), so irq_handler() never runs
+    // its "restore SCREEN_BG_COLOR" branch while it's active, leaving
+    // any code-00 margin pixel showing whatever stale color the ALM
+    // chain's tail happened to leave in $D021 -- confirmed via a
+    // headless bitmap dump: the bug matched a suspiciously full-width
+    // stripe above the intended top band edge in an early screenshot.
+    uint8_t clear_byte = (render_mode == MODE_GOURAUD || render_mode == MODE_ALM_TEST)
+                              ? mc_fill_byte[MC_FG]
+                              : 0x00;
+    memset((void *)back_bitmap, clear_byte, 8000);
 
     rotate_and_project(angle_x, angle_y);
+    // This frame's ALM state (Stage 2's ALM step): whether it needs
+    // ALM at all, and if so its y-range -- the full 8-vertex
+    // screen-space bounding box, not per-visible-face, see ALM_YMIN's
+    // comment for why that's a safe, cheap over-approximation.
+    // Captured into locals *here*, from render_mode as it is for this
+    // frame's own draw below, not re-read at the flip further down:
+    // poll_mode_keys() runs in between and can change render_mode for
+    // the *next* frame, which must not retroactively change what this
+    // already-drawn frame publishes as its own ALM state. Published to
+    // the volatile alm_* globals irq_handler() reads at the buffer
+    // flip below, not here, since this frame isn't on screen yet.
+    uint8_t pending_alm_active =
+        (render_mode == MODE_GOURAUD || render_mode == MODE_ALM_TEST);
+    uint8_t pending_alm_ymin = 0, pending_alm_ymax = 0;
+    if (render_mode == MODE_GOURAUD) {
+      pending_alm_ymin = pending_alm_ymax = (uint8_t)proj_y[0];
+      for (uint8_t v = 1; v < 8; v++) {
+        uint8_t y = (uint8_t)proj_y[v];
+        if (y < pending_alm_ymin) {
+          pending_alm_ymin = y;
+        }
+        if (y > pending_alm_ymax) {
+          pending_alm_ymax = y;
+        }
+      }
+    } else if (render_mode == MODE_ALM_TEST) {
+      // Fixed range, not vertex-derived -- draw_alm_test_pattern()'s
+      // bands are static, not tied to the (still-rotating, but
+      // irrelevant here) cube geometry.
+      pending_alm_ymin = ALM_TEST_YMIN;
+      pending_alm_ymax = ALM_TEST_YMAX;
+    }
     // Only (re-)fill this buffer's screen RAM the first time it's used
     // after render_mode actually changed -- see buf_mode's comment for
     // why nothing needs it touched again while the mode stays the same.
     if (buf_mode[next_buf] != render_mode) {
-      // MODE_GOURAUD reuses MODE_FLAT's FLAT_SCREEN_COLOR: it's still
-      // only ever the same two fixed fill colors (MC_FG/MC_FACE_B), see
-      // MODE_GOURAUD's comment -- only which pixels get which code
-      // changes, not what the codes mean.
-      uint8_t flat_screen = (render_mode == MODE_FLAT || render_mode == MODE_GOURAUD);
-      memset((void *)back_screen, flat_screen ? FLAT_SCREEN_COLOR : DEFAULT_SCREEN_COLOR, 1000);
+      uint8_t screen_byte;
+      if (render_mode == MODE_FLAT) {
+        screen_byte = FLAT_SCREEN_COLOR;
+      } else if (render_mode == MODE_GOURAUD) {
+        screen_byte = GOURAUD_SCREEN_COLOR;
+      } else if (render_mode == MODE_ALM_TEST) {
+        // code 01 = GOURAUD_ALM_COLOR_A (left band), code 10 =
+        // GOURAUD_ALM_COLOR_B (right band) -- see
+        // draw_alm_test_pattern()'s comment.
+        screen_byte = (GOURAUD_ALM_COLOR_A << 4) | GOURAUD_ALM_COLOR_B;
+      } else {
+        screen_byte = DEFAULT_SCREEN_COLOR;
+      }
+      memset((void *)back_screen, screen_byte, 1000);
       buf_mode[next_buf] = render_mode;
+    }
+    // Color RAM (code 11) isn't bank-switched -- one physical copy, so
+    // this is keyed on color_ram_mode (a single flag), not buf_mode[]
+    // (one per buffer). Same "only touch it on an actual change" idea,
+    // just not tied to which buffer is being drawn.
+    if (color_ram_mode != render_mode) {
+      uint8_t color_ram_byte =
+          (render_mode == MODE_GOURAUD) ? GOURAUD_SHADE_HI : WIREFRAME_LINE_COLOR;
+      memset((void *)COLOR_RAM, color_ram_byte, 1000);
+      color_ram_mode = render_mode;
     }
     if (render_mode == MODE_FLAT) {
       light_faces(angle_x, angle_y);
@@ -1447,6 +1865,8 @@ int main(void) {
     } else if (render_mode == MODE_GOURAUD) {
       light_gouraud_vertices(angle_x, angle_y);
       draw_faces_gouraud();
+    } else if (render_mode == MODE_ALM_TEST) {
+      draw_alm_test_pattern();
     } else {
       draw_cube(proj_x, proj_y);
     }
@@ -1480,6 +1900,19 @@ int main(void) {
     wait_raster(250);
     CIA2.pra = (CIA2.pra & 0xfc) | bank_bits[next_buf];
     display_buf = next_buf;
+    // Publish this now-displayed frame's ALM range right after the
+    // flip, not before -- irq_handler() must never see ALM_YMIN/YMAX
+    // update ahead of the buffer they actually describe. SEI()/CLI()
+    // guards against the line-0 IRQ reading a torn combination (e.g.
+    // ALM_ACTIVE already 1 but ALM_YMAX still last frame's) -- we're
+    // deep in vertical blank here (line 250, well past where any of
+    // this frame's own ALM firings could occur), so this can't race
+    // the chain it's about to arm.
+    SEI();
+    ALM_ACTIVE = pending_alm_active;
+    ALM_YMIN = pending_alm_ymin;
+    ALM_YMAX = pending_alm_ymax;
+    CLI();
   }
 
   return 0;

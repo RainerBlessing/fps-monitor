@@ -109,7 +109,17 @@ def find_irq_exit_address(irq_entry):
     (the Kernal register-restore-and-RTI exit point -- see main.c's
     comment above irq_handler for why it can't be a plain RTI). Found
     by disassembly, not assumed, so this stays correct if the handler
-    body changes size."""
+    body changes size.
+
+    Bug history: the search window here used to be a fixed +0x40 (64)
+    bytes from irq_entry -- true when this was written (a handful of
+    instructions), but the docstring's own "stays correct if the
+    handler body changes size" claim silently stopped holding once
+    MODE_GOURAUD's ALM raster-IRQ state machine grew irq_handler() past
+    64 bytes (the disassembled body runs to about 0x77 bytes -- see
+    'jmp $ea81's actual offset in a build), and this then failed with
+    HarnessError instead of adapting. +0x200 (512 bytes) is generous
+    headroom over that for further growth."""
     llvm_objdump = Path.home() / ".local/share/llvm-mos-sdk/bin/llvm-objdump"
     out = subprocess.run(
         [
@@ -117,7 +127,7 @@ def find_irq_exit_address(irq_entry):
             "-d",
             "--triple=mos",
             f"--start-address=0x{irq_entry:x}",
-            f"--stop-address=0x{irq_entry + 0x40:x}",
+            f"--stop-address=0x{irq_entry + 0x200:x}",
             str(ELF),
         ],
         check=True,

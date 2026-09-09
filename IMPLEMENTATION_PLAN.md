@@ -201,8 +201,98 @@ comparison against Stage 1 shown on the HUD.
 **Tests**: A regression test asserting the dithered bitmap for one
 face contains more than 2 distinct code values (proves interpolation
 is actually happening, not a flat fill mislabeled as Gouraud).
-**Status**: In Progress -- software interpolation/dithering done (see
-note above); ALM extension not started.
+**Status**: Complete (2026-09-09). ALM implemented as designed:
+`RASTER_PHASE`/`ALM_ACTIVE`/`ALM_YMIN`/`ALM_YMAX`/`ALM_NEXT_COLOR`/
+`ALM_LINE` (fixed addresses, see their comment) drive a single
+raster-IRQ state machine in `irq_handler()` that, only while
+MODE_GOURAUD is displayed, chains through every scanline the cube's
+8-vertex bounding box covers and alternates `VIC.bgcolor0` between
+`GOURAUD_ALM_COLOR_A`/`GOURAUD_ALM_COLOR_B` (COLOR_GRAY2/COLOR_LIGHTBLUE
+-- the closest luminance pair of all 120 possible C64 color pairs,
+computed from the real Colodore palette, not recalled from memory).
+The pixel-code palette was reassigned for MODE_GOURAUD to make room:
+code 00 (`VIC.bgcolor0`) is the ALM slot instead of background; code
+01 (screen RAM high nibble) became background instead; code 10/11 are
+two static shade tones (`GOURAUD_SHADE_LO`/`GOURAUD_SHADE_HI`,
+COLOR_BLUE/COLOR_CYAN); MODE_GOURAUD draws no face outline (no pixel
+code left for one -- see `draw_faces_core()`). `gouraud_dither_code()`
+now quantizes into three zones (two dithered boundaries at
+`+-GOURAUD_THRESHOLD`) across those four codes instead of one boundary
+between two. '3' now also raises turbo to `MAX_TURBO_SPEED_INDEX` (the
+board's actual maximum, not just >=10MHz like '2') -- the ALM chain's
+per-scanline Kernal-vectored IRQ overhead needs real headroom to keep
+up. Verified via the extended `GouraudShadingTests` (`make test`,
+13/13) and visually in a `--enable-gtk3ui` build of the local
+`-C64UTurbo`-patched VICE checkout (the harness's own
+`--enable-headlessui` build has no window at all).
+
+Two serious bugs hit and fixed while wiring this up, both diagnosed via
+the same "dump memory between individual `goto`s" technique SCAN_XMIN's
+bug used (see that macro's comment) -- worth knowing about before Stage
+3/4 add more IRQ-adjacent state:
+
+  - `ALM_YMIN` etc. were originally plain `static volatile uint8_t`
+    globals; the compiler auto-placed one of them (only that one) into
+    its own "extra zero page" allocation pool, the same pool it reuses
+    for *unrelated* functions' locals under the assumption that two
+    pieces of code never active at the same time can share a slot --
+    an assumption an asynchronously-firing interrupt breaks. Fixed by
+    giving all six fixed addresses instead (same technique as
+    SCAN_XMIN), removing them from that pool entirely.
+  - The much bigger one, and NOT fixed by the above: llvm-mos keeps a
+    separate, *always-in-use* pool of "imaginary registers" in zero
+    page ($02-$25) that the compiler uses as scratch for practically
+    any expression needing a temp -- including inside the SDK's own
+    `memset()`/`memcpy()`, which use $04/$05 as their live destination
+    pointer while a copy loop runs. `irq_handler()`'s own compiled code
+    (something as simple as an 8-bit `>=` comparison -- confirmed to
+    reliably pick $04 in this compiler regardless of how the operands
+    are declared) used that *same* register, so an ALM IRQ firing in
+    the middle of an unrelated `memset()` call elsewhere in the program
+    silently corrupted that call's destination pointer, making it
+    scribble into essentially random memory (in practice: one buffer's
+    screen RAM getting overwritten with a *different* buffer's
+    bitmap-clear byte, with no code path that should ever connect the
+    two). Fixed by saving/restoring the *entire* imaginary-register
+    pool (36 bytes, $02-$25) around `irq_handler()` by hand, in inline
+    asm, before/after the Kernal-stub-compatible body -- deliberately
+    the whole pool rather than just the one register this build
+    happens to use, since a future edit could get a different
+    register. This is what `__attribute__((interrupt))` does
+    automatically on this target, but that attribute also re-pushes
+    A/X/Y and ends in a plain RTI, incompatible with the "entered via a
+    Kernal-stub `jmp`, must exit via `jmp $ea81`" convention this
+    handler already needs -- see `irq_handler()`'s comment for the
+    full account, including the disassembly evidence.
+  - Net effect on IRQ cost: RasterIrqTests.MAX_SAFE_IRQ_CYCLES rose
+    1000 -> 1400 to cover the ~1100-cycle measured cost of that
+    save/restore -- still nowhere near the 19656-cycle hard ceiling,
+    and only payable at all because MODE_GOURAUD already requires
+    turbo (now MAX_TURBO_SPEED_INDEX).
+
+Visual verification and tuning (2026-09-09, after the imaginary-register
+fix made the ALM effect visible at all): the first real render showed
+visible horizontal A/B stripes rather than a blended tone, prompting a
+dedicated diagnostic, `MODE_ALM_TEST` ('4' key -- see
+`draw_alm_test_pattern()`'s comment) -- a controlled side-by-side of
+solid-A / ALM-alternating / solid-B bands, isolating the ALM raster
+chain from the rest of the renderer. That surfaced one real bug (fixed):
+`MODE_ALM_TEST`'s bitmap clear used code 00 like wireframe/flat instead
+of code 01 like MODE_GOURAUD, so margins outside its bands (ALM_ACTIVE
+being unconditionally true in this mode means `irq_handler()`'s
+background-restore branch never runs) showed a stale, un-alternated
+leftover ALM color across the full screen width -- confirmed via a
+headless bitmap dump showing the actual 3-band pixel-code layout was
+correct all along; the visible defect was only in the undrawn margin.
+With that fixed, ALM read as intended: a genuine blended intermediate
+tone, not stripes -- confirmed on the real cube render too (GRAY2/
+LIGHTBLUE reading as a smooth grey step between the static COLOR_BLUE/
+COLOR_CYAN shade bands). `GOURAUD_DITHER_AMPLITUDE` tuned down again,
+800 -> 550, once the transition zones were finally visible clearly
+enough to judge (narrower, less texture-heavy dithered bands on both
+sides of the ALM zone). `MODE_ALM_TEST` is left in the source as a
+permanent diagnostic tool for retuning `GOURAUD_ALM_COLOR_A/B` --
+edit those two `#define`s and rebuild, no code changes needed.
 
 ## Stage 3: C64U Custom-Palette Gouraud (hardware-specific variant)
 **Goal**: A third comparison point beyond "Stage 2 on any C64" --
