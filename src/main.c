@@ -14,8 +14,8 @@
 // turbo speed live from there (real Ultimate 64 hardware only; see
 // detect_u64_turbo()).
 //
-// Three render modes, switched live with the '1'/'2'/'3' keys (see
-// poll_mode_keys()):
+// Three cube render modes, switched live with the '1'/'2'/'3' keys
+// (see poll_mode_keys()), plus one diagnostic mode ('4'):
 //   '1' -- wireframe (the original mode: 12 edges, Bresenham lines)
 //   '2' -- flat shading: each visible face solid-filled, lit or unlit
 //          (FLAT_FACE_COLOR_A/B) by real per-face lighting against a
@@ -23,16 +23,21 @@
 //          outline (see draw_faces_flat()); needs real turbo
 //          hardware, and raises the turbo speed to >=10MHz first if
 //          it isn't already (see poll_mode_keys())
-//   '3' -- Gouraud (Stage 2 of IMPLEMENTATION_PLAN.md): same two fixed
-//          fill colors as '2', but chosen per pixel instead of per
-//          face, interpolating each face's per-vertex lighting
-//          (light_gouraud_vertices()) across its interior and
-//          ordered-dithering between the two colors near the
-//          light/dark boundary (see gouraud_dither_code()) instead of
-//          one flat per-face cutoff; same turbo requirement as '2'
-// The point is to make the FPS cost of each progressively more
-// expensive, per-pixel technique directly visible against the cheaper
-// ones at the same turbo speed.
+//   '3' -- Gouraud (Stage 2 of IMPLEMENTATION_PLAN.md): per-pixel
+//          shading instead of per-face, interpolating each face's
+//          per-vertex lighting (light_gouraud_vertices()) across its
+//          interior and quantizing into MODE_GOURAUD's own four-code
+//          palette (two static shade tones plus an ALM-alternated
+//          slot, see this file's palette comment near MC_BG), ordered-
+//          dithered at each quantization boundary (see
+//          gouraud_dither_code()); no face outline (no pixel code left
+//          for one); needs maximum turbo (see MAX_TURBO_SPEED_INDEX)
+//   '4' -- MODE_ALM_TEST, a permanent diagnostic mode for tuning
+//          GOURAUD_ALM_COLOR_A/B, not part of the cube demo itself --
+//          see draw_alm_test_pattern()'s comment
+// The point of '1'/'2'/'3' is to make the FPS cost of each
+// progressively more expensive, per-pixel technique directly visible
+// against the cheaper ones at the same turbo speed.
 //
 // A small FPS/MHz HUD is drawn directly into the bitmap (top-left
 // corner, using glyphs copied from the character ROM -- bitmap mode
@@ -402,33 +407,22 @@ static int16_t proj_x[8], proj_y[8];
 // between (SCAN_XMIN[y], SCAN_IMIN[y]) and (SCAN_XMAX[y], SCAN_IMAX[y]),
 // the same DDA idea as x, just carried alongside it.
 //
-// NOT plain `static int16_t[200]` -- SCAN_XMIN/SCAN_XMAX originally
-// were (pre-Stage-2), and SCAN_IMIN/SCAN_IMAX were added the same way.
-// Bug history: the compiler/linker has no idea $4000+ is reserved for
-// BUF_A_SCREEN/BUF_A_BITMAP (see that #define's comment) -- nothing
-// enforces the boundary, it just happened to hold while this program
-// was small. Adding MODE_GOURAUD's ~6 new rendering functions grew the
-// static local-variable footprint llvm-mos allocates for them enough
-// that regular BSS placement pushed SCAN_XMAX[] (pre-existing, e.g.
-// unrelated to the *new* arrays) itself past $4000, and moving only
-// the two new arrays out first still left SCAN_XMAX[] overlapping
-// BUF_A_SCREEN's $4000-$43E7 window by about 100 bytes -- writing it
-// silently corrupted screen RAM moments after it had just been
-// memset() to FLAT_SCREEN_COLOR, causing GouraudShadingTests.
-// test_screen_ram_is_uniform_flat_color to fail (diagnosed via `nm -n`
-// showing the array's linked address landing inside $4000-$43e7).
-// Fixed by moving all four arrays out of linker-managed BSS entirely,
-// into the unused gap between BUF_A_SCREEN ($4000-$43E7) and
-// BUF_A_BITMAP ($6000-$7FFF) -- outside both windows the VIC actually
-// reads, same manual-addressing style as those buffers themselves, and
-// leaving several KB of headroom for later stages (ALM, Phong) that
-// will need their own scratch memory. See also src/link.ld, which
-// turns any *future* BSS overflow past $4000 into a hard link error
-// instead of this kind of silent corruption.
-#define SCAN_XMIN ((int16_t *)0x4400) // 200 entries, 400 bytes
-#define SCAN_XMAX ((int16_t *)0x4590) // 200 entries, 400 bytes (0x4400+400)
-#define SCAN_IMIN ((int16_t *)0x4720) // 200 entries, 400 bytes (0x4590+400)
-#define SCAN_IMAX ((int16_t *)0x48b0) // 200 entries, 400 bytes (0x4720+400)
+// NOT plain `static int16_t[200]`: the linker has no idea $4000+ is
+// reserved for BUF_A_SCREEN/BUF_A_BITMAP below, so ordinary BSS
+// placement can (and once did) silently grow into it -- see "Manually-
+// addressed VIC buffers vs. the linker's automatic BSS placement" in
+// docs/development-notes.md for the full incident. Fixed addresses in
+// the unused gap between BUF_A_SCREEN ($4000-$43E7) and BUF_A_BITMAP
+// ($6000-$7FFF) instead, computed from one SCRATCH_BASE + running
+// offsets (not four independently hand-typed literals, so a later
+// addition can't silently drift into an earlier one's space) --
+// src/link.ld turns any future BSS overflow into a hard link error as
+// a second line of defense.
+#define SCRATCH_BASE 0x4400
+#define SCAN_XMIN ((int16_t *)(SCRATCH_BASE)) // 200 entries, 400 bytes
+#define SCAN_XMAX ((int16_t *)(SCRATCH_BASE + 400))  // 200 entries, 400 bytes
+#define SCAN_IMIN ((int16_t *)(SCRATCH_BASE + 800))  // 200 entries, 400 bytes
+#define SCAN_IMAX ((int16_t *)(SCRATCH_BASE + 1200)) // 200 entries, 400 bytes
 
 // Points at whichever buffer is currently being drawn into (the one
 // NOT on screen). Sub-frame draw progress is only ever visible in
@@ -446,11 +440,12 @@ static volatile uint8_t *back_screen;
 
 // Render mode, switched live via the '1'/'2'/'3' keys (see
 // poll_mode_keys()). MODE_GOURAUD is Stage 2 of IMPLEMENTATION_PLAN.md:
-// same two fixed fill colors as MODE_FLAT (FLAT_SCREEN_COLOR), but
-// face_pixel_code[]'s one-code-per-face choice is replaced by a
-// per-pixel dithered choice between them (see fill_row_gouraud()).
-// MODE_ALM_TEST ('4' key): TEMPORARY diagnostic mode, not part of the
-// shipped demo -- see draw_alm_test_pattern()'s comment. Kept as a
+// its own four-code palette (see this file's palette comment near
+// MC_BG), not MODE_FLAT's FLAT_SCREEN_COLOR -- face_pixel_code[]'s
+// one-code-per-face choice is replaced by a per-pixel dithered choice
+// across those four codes (see fill_row_gouraud()).
+// MODE_ALM_TEST ('4' key): a permanent diagnostic mode, not part of
+// the cube demo itself -- see draw_alm_test_pattern()'s comment. Kept as a
 // real mode (not a separate debug build) so it's reachable live in a
 // running VICE window without a rebuild-per-look-around cycle.
 enum { MODE_WIREFRAME = 0, MODE_FLAT = 1, MODE_GOURAUD = 2, MODE_ALM_TEST = 3 };
@@ -595,32 +590,15 @@ static volatile uint8_t second_flag = 0;
 // ALM_YMAX.
 enum { RASTER_FRAME_START = 0, RASTER_ALM_LINE = 1 };
 
-// Fixed addresses in the same unused BUF_A_SCREEN/BUF_A_BITMAP gap
-// SCAN_XMIN etc. use (see that macro's comment for the full
-// reasoning/layout) -- NOT plain `static volatile uint8_t` like an
-// earlier draft had. Bug history: with that draft, the compiler placed
-// ALM_YMIN (only that one -- `nm -n` showed it, uniquely among these
-// six, landing at zero page $33) into its own automatic "extra zero
-// page" allocation pool, the same one it reuses for *unrelated*
-// functions' transient scratch storage (e.g. inside memset()) on the
-// assumption that two pieces of code never active "at the same time"
-// can safely share a slot -- an assumption that only holds for normal
-// synchronous call/return control flow, not for a variable ALSO
-// written from an asynchronously-firing interrupt handler. The result:
-// while MODE_GOURAUD's ALM chain was firing during main()'s *own*
-// frame draw (not even the frame ALM_YMIN belonged to), an interrupt
-// landing mid-memset() intermittently corrupted that memset's own
-// scratch use of the same zero-page slot, causing it to skip large
-// chunks of the buffer -- diagnosed via the same "dump memory after
-// each individual goto" technique as SCAN_XMIN's bug (see that
-// comment): buffer B's screen RAM was perfectly correct right after
-// its own draw, then partially reverted to stale bytes purely from
-// buffer A's *next* frame executing, with no code path that should
-// ever touch buffer B at all. Explicit fixed addresses, like
-// SCAN_XMIN, sidestep the compiler's automatic allocator (and its
-// blind spot for interrupts) entirely -- not just for ALM_YMIN, but
-// for all six of these, since nothing today stops a future rebuild
-// from picking a different one to zero-page-optimize instead.
+// Fixed addresses (SCRATCH_BASE-relative, see SCAN_XMIN's comment),
+// not plain `static volatile uint8_t` -- these are shared between
+// irq_handler() and main(), and the compiler's automatic zero-page
+// placement doesn't know an asynchronous interrupt can be "active" at
+// the same time as normal code; see "llvm-mos's imaginary register
+// zero-page pool is not interrupt-safe" in docs/development-notes.md
+// for the incident this avoids (both the first, smaller version of it
+// -- one of these six landing in the compiler's own zero-page pool --
+// and the bigger one inside irq_handler() itself, below).
 //
 // RASTER_PHASE/ALM_NEXT_COLOR/ALM_LINE are irq_handler()-internal
 // state -- see that function's comment on why it can have no locals
@@ -640,12 +618,13 @@ enum { RASTER_FRAME_START = 0, RASTER_ALM_LINE = 1 };
 // firing writes -- toggled every firing, so consecutive raster lines
 // alternate (the actual ALM effect). ALM_LINE: this firing's current
 // raster line, read once via VIC.rasterline.
-#define RASTER_PHASE (*(volatile uint8_t *)0x4a40)
-#define ALM_ACTIVE (*(volatile uint8_t *)0x4a41)
-#define ALM_YMIN (*(volatile uint8_t *)0x4a42)
-#define ALM_YMAX (*(volatile uint8_t *)0x4a43)
-#define ALM_NEXT_COLOR (*(volatile uint8_t *)0x4a44)
-#define ALM_LINE (*(volatile uint8_t *)0x4a45)
+#define ALM_STATE_BASE (SCRATCH_BASE + 1600) // past SCAN_IMAX (1200+400)
+#define RASTER_PHASE (*(volatile uint8_t *)(ALM_STATE_BASE + 0))
+#define ALM_ACTIVE (*(volatile uint8_t *)(ALM_STATE_BASE + 1))
+#define ALM_YMIN (*(volatile uint8_t *)(ALM_STATE_BASE + 2))
+#define ALM_YMAX (*(volatile uint8_t *)(ALM_STATE_BASE + 3))
+#define ALM_NEXT_COLOR (*(volatile uint8_t *)(ALM_STATE_BASE + 4))
+#define ALM_LINE (*(volatile uint8_t *)(ALM_STATE_BASE + 5))
 
 // Installed at the soft IRQ vector ($0314/$0315). By the time this
 // runs, the Kernal's IRQ entry stub ($FF48) has already pushed A/X/Y
@@ -670,50 +649,20 @@ enum { RASTER_FRAME_START = 0, RASTER_ALM_LINE = 1 };
 // wireframe/flat mode (idempotent: it's already SCREEN_BG_COLOR
 // there), traded for correctness of MODE_GOURAUD's actual last line.
 //
-// Bug history -- the actual one that mattered: this function's own
-// compiled body can, and did, corrupt an in-progress memset() call
-// running elsewhere in the program at the moment this IRQ happens to
-// fire. Root cause: llvm-mos keeps a small pool of "imaginary
-// registers" in zero page ($02-$25, see mos-platform's imag-regs.ld)
-// that the compiler freely uses as scratch for ANY expression that
-// needs a temp -- including the SDK's own memset()/memcpy(), which use
-// $04/$05 as their live destination-pointer low/high byte while a copy
-// loop is running (confirmed by disassembling __memset: `sta ($4),y`).
-// This function's ALM_LINE >= ALM_YMAX comparison also got compiled to
-// use $04 as scratch (confirmed by disassembling several rephrasings
-// of that exact comparison -- an 8-bit ">=" between two memory values
-// reliably picks $04 in this compiler, regardless of how the operands
-// are declared). Neither usage is wrong on its own -- the compiler's
-// register allocator assumes normal synchronous call/return control
-// flow, where two pieces of code that are never "active" at the same
-// time can safely share a scratch slot. That assumption doesn't hold
-// for a handler that can fire in the middle of literally anything
-// else, including a live memset() call: a store to $04 here silently
-// overwrote that call's destination-pointer low byte, so it resumed
-// writing to a near-random address for the rest of its loop --
-// diagnosed via the same "dump memory between individual gotos"
-// technique as SCAN_XMIN's bug (see that macro's comment): buffer B's
-// screen RAM was perfectly correct right after its own draw, then
-// partially reverted to buffer A's bitmap-clear byte (0x55) purely
-// from buffer A's *next* frame executing its own memset() -- with no
-// code path that should ever touch buffer B at all.
-//
-// Fixed by saving/restoring the *entire* imaginary-register pool
-// around this whole function, not just $04/$05 -- deliberately more
-// than today's known-necessary minimum: a future edit to this
-// function's body could get a different comparison or expression
-// allocated to a different imaginary register, and there would be no
-// compile-time signal that it needs the same protection. This is what
-// `__attribute__((interrupt))` does automatically on this target
-// (confirmed by inspecting its generated prologue), but that attribute
-// also pushes A/X/Y again and expects to end in a plain RTI, which
-// conflicts with the Kernal-stub calling convention this function
-// already has to use -- so it's done by hand here instead, for exactly
-// the zero-page range and nothing else.
-// $02-$25 (36 bytes: __rc0 through __rc31, see imag-regs.ld) -- kept
-// as a literal range rather than symbolic __rc0/__rc31 references,
-// matching this file's existing inline-asm style (e.g. install_irq()'s
-// "sta $0314"/"sta $0315") of hardcoded addresses over named operands.
+// Bug history: this function's own compiled body once corrupted an
+// in-progress memset() call running elsewhere in the program at the
+// moment this IRQ fired -- llvm-mos's small zero-page "imaginary
+// register" scratch pool ($02-$25) is shared, unprotected, between
+// the SDK's own memset()/memcpy() and whatever the compiler picks for
+// an ordinary comparison's temp here, and the two collided. Full
+// account (disassembly evidence, why __attribute__((interrupt)) isn't
+// usable here, the diagnosis technique) in "llvm-mos's imaginary
+// register zero-page pool is not interrupt-safe",
+// docs/development-notes.md. Fix, below: save/restore the whole pool
+// ($02-$25, 36 bytes: __rc0 through __rc31, see imag-regs.ld -- a
+// literal range, matching this file's existing inline-asm style of
+// hardcoded addresses over named operands) around this entire
+// function, not just the one register today's build happens to need.
 void irq_handler(void) {
   asm volatile("ldx #0\n\t"
                "1:\n\t"
@@ -732,7 +681,16 @@ void irq_handler(void) {
       second_flag = 1;
     }
     if (ALM_ACTIVE) {
-      ALM_NEXT_COLOR = GOURAUD_ALM_COLOR_A;
+      // Phase locked to ALM_YMIN's own parity (even=A, odd=B), not
+      // always "A first" -- ALM_YMIN moves by a line or more between
+      // frames as the cube rotates, and "always start on A" would let
+      // the A/B assignment for a given *screen* raster line flip from
+      // one frame to the next depending on which parity ALM_YMIN
+      // happened to land on, a subtle frame-to-frame shimmer. Locking
+      // to screen-space parity keeps "even raster -> A, odd -> B" a
+      // true constant, same as gouraud_bayer2x2[]'s x&1/y&1 anchoring.
+      ALM_NEXT_COLOR =
+          (ALM_YMIN & 1) ? GOURAUD_ALM_COLOR_B : GOURAUD_ALM_COLOR_A;
       VIC.rasterline = ALM_YMIN;
       RASTER_PHASE = RASTER_ALM_LINE;
     } else {
@@ -964,7 +922,7 @@ static void poll_mode_keys(uint8_t *mode, uint8_t has_turbo, uint8_t *speed) {
     *mode = MODE_GOURAUD;
   }
   if (four_down && !four_was_down && has_turbo) {
-    // MODE_ALM_TEST -- TEMPORARY diagnostic mode, see
+    // MODE_ALM_TEST -- permanent diagnostic mode, see
     // draw_alm_test_pattern()'s comment. Same speed requirement as
     // MODE_GOURAUD: it's the identical ALM raster-IRQ chain.
     if (*speed < MAX_TURBO_SPEED_INDEX) {
@@ -1419,9 +1377,34 @@ static void light_gouraud_vertices(uint8_t angle_x, uint8_t angle_y) {
 // error -- but wider than needed for a less texture-heavy look,
 // particularly on the boundary next to GOURAUD_SHADE_HI.
 #define GOURAUD_DITHER_AMPLITUDE 550
+
+// GOURAUD_INTENSITY_SHIFT/GOURAUD_FRAC_BITS: narrows fill_row_gouraud()'s
+// per-pixel DDA from 32-bit to 16-bit fixed point -- disassembly of the
+// 32-bit version showed a 4-byte add plus two multi-byte signed
+// compares per pixel (see docs/development-notes.md's cycle-counter
+// section), expensive on a register-starved 6502. Shifting the
+// vertex_dot[]-scale intensity right by GOURAUD_INTENSITY_SHIFT before
+// the DDA makes that possible; both bounds below are provably safe
+// from vertex_dot[]'s own established ~+-10279 range (see that
+// array's comment), not just empirically hoped: worst-case shifted
+// magnitude 10320>>7 ~= 80, so a GOURAUD_FRAC_BITS=7 fixed-point
+// endpoint (80<<7=10240) and even a worst-case span=1 per-pixel step
+// (numerator (2*80)<<7=20480) both fit int16_t (max 32767) with
+// margin, with no assumption needed about span/delta correlation.
+// Trade-off: discards up to +-64 raw-scale units
+// (2^GOURAUD_INTENSITY_SHIFT / 2) before any threshold comparison --
+// about +-1.9% of GOURAUD_THRESHOLD, small next to the existing
+// +-GOURAUD_DITHER_AMPLITUDE dithered transition band.
+#define GOURAUD_INTENSITY_SHIFT 7
+#define GOURAUD_FRAC_BITS 7
+// What gouraud_bayer2x2[]/gouraud_dither_code() actually compare
+// against -- GOURAUD_DITHER_AMPLITUDE/GOURAUD_THRESHOLD above keep
+// their own tuning-history comments in the original, unshifted scale.
+#define GOURAUD_DITHER_AMPLITUDE_S \
+  (GOURAUD_DITHER_AMPLITUDE >> GOURAUD_INTENSITY_SHIFT)
 static const int16_t gouraud_bayer2x2[2][2] = {
-    {-GOURAUD_DITHER_AMPLITUDE, GOURAUD_DITHER_AMPLITUDE / 3},
-    {GOURAUD_DITHER_AMPLITUDE, -GOURAUD_DITHER_AMPLITUDE / 3},
+    {-GOURAUD_DITHER_AMPLITUDE_S, GOURAUD_DITHER_AMPLITUDE_S / 3},
+    {GOURAUD_DITHER_AMPLITUDE_S, -GOURAUD_DITHER_AMPLITUDE_S / 3},
 };
 
 // Two quantization boundaries split vertex_dot[]'s ~+-10279 range (see
@@ -1433,33 +1416,92 @@ static const int16_t gouraud_bayer2x2[2][2] = {
 // they're independent thresholds on one continuous value, not two
 // unrelated comparisons that could disagree over a pixel's color.
 #define GOURAUD_THRESHOLD 3400
+#define GOURAUD_THRESHOLD_S (GOURAUD_THRESHOLD >> GOURAUD_INTENSITY_SHIFT)
 
-static uint8_t gouraud_dither_code(int16_t intensity, uint8_t x, uint8_t y) {
+// intensity_s is already shifted by GOURAUD_INTENSITY_SHIFT (see that
+// constant's comment) -- callers never pass a raw vertex_dot[]-scale
+// value here.
+static uint8_t gouraud_dither_code(int16_t intensity_s, uint8_t x, uint8_t y) {
   int16_t bias = gouraud_bayer2x2[y & 1][x & 1];
-  int16_t biased = intensity + bias;
-  if (biased < -GOURAUD_THRESHOLD) {
+  int16_t biased = intensity_s + bias;
+  if (biased < -GOURAUD_THRESHOLD_S) {
     return MC_FACE_B;
   }
-  if (biased > GOURAUD_THRESHOLD) {
+  if (biased > GOURAUD_THRESHOLD_S) {
     return MC_OUTLINE;
   }
   return MC_BG;
 }
 
-// Per-pixel dithered fill for MODE_GOURAUD -- fill_row()'s byte-batched
-// fast path doesn't apply here: the pixel code can differ from one
-// multicolor pixel to the next by design (see gouraud_dither_code()),
-// so there's no run of identical pixels to collapse into a single
-// store. That's a deliberate cost, not an oversight -- Stage 2 exists
-// specifically to make a per-pixel shading cost visible on the FPS HUD,
-// the same way MODE_FLAT made per-pixel solid fill visible against
-// MODE_WIREFRAME.
+// gouraud_step()/gouraud_pack_byte(): fill_row_gouraud()'s per-pixel
+// helpers -- see that function's comment for the overall approach.
+// *intensity_fp is GOURAUD_FRAC_BITS-fractional-bit fixed point in the
+// GOURAUD_INTENSITY_SHIFT-narrowed domain (see that constant's
+// comment) -- a 16-bit DDA, not the original 32-bit one. Advanced by
+// step_fp each call; mc_x/yy identify the pixel for
+// gouraud_dither_code()'s per-pixel Bayer bias, same as before.
+static uint8_t gouraud_step(int16_t *intensity_fp, int16_t step_fp,
+                             uint8_t mc_x, uint8_t yy) {
+  uint8_t code = gouraud_dither_code(
+      (int16_t)(*intensity_fp >> GOURAUD_FRAC_BITS), mc_x, yy);
+  *intensity_fp += step_fp;
+  return code;
+}
+
+// Packs 4 consecutive pixels' codes (mc_x, mc_x+1, mc_x+2, mc_x+3 --
+// always a byte-aligned group, i.e. mc_x is a multiple of 4, matching
+// mc_shift[]'s MSB-first packing) into one bitmap byte, advancing the
+// DDA through all 4.
+static uint8_t gouraud_pack_byte(int16_t *intensity_fp, int16_t step_fp,
+                                  uint8_t mc_x, uint8_t yy) {
+  uint8_t c0 = gouraud_step(intensity_fp, step_fp, mc_x, yy);
+  uint8_t c1 = gouraud_step(intensity_fp, step_fp, mc_x + 1, yy);
+  uint8_t c2 = gouraud_step(intensity_fp, step_fp, mc_x + 2, yy);
+  uint8_t c3 = gouraud_step(intensity_fp, step_fp, mc_x + 3, yy);
+  return (uint8_t)((c0 << 6) | (c1 << 4) | (c2 << 2) | c3);
+}
+
+// Dithered fill for MODE_GOURAUD -- reworked from an earlier version
+// that did a fresh integer division *and* a masked MC_WRITE() for
+// every single pixel (~100 divisions, ~100 read-mask-or-store cycles
+// for a typical span), on the reasoning that Stage 2 exists to make a
+// per-pixel shading cost visible, so a naive per-pixel implementation
+// was the honest thing to measure. On review, that conflated "this
+// mode is inherently more expensive than flat fill" (true, and still
+// the point) with "implemented as expensively as possible" (not a
+// meaningful data point -- the interesting number for a C64U renderer
+// is what a *competent* Gouraud implementation costs, not a
+// deliberately naive one). Reworked into the two techniques
+// fill_row()/fill_face() already use elsewhere in this file, just
+// combined for the first time here:
+//   - Fixed-point DDA (see intensity_fp below) instead of a division
+//     per pixel: one division to find the per-pixel step, then pure
+//     addition per pixel -- gouraud_step()'s job.
+//   - Byte-batching (gouraud_pack_byte()) for any bitmap byte a span
+//     covers entirely: pack all 4 pixels' codes and do one plain
+//     store, the same "skip the masked read-modify-write when nothing
+//     needs preserving" idea fill_row()'s mc_fill_byte[] does for flat
+//     fill -- it just weighs against the previous byte's fixed
+//     single code there, and against gouraud_dither_code()'s
+//     potentially-different code per pixel here (mc_x0/pos0/byte0/
+//     etc. below are otherwise identical to fill_row()'s). Only the
+//     (at most two) partial bytes at a span's own left/right edges
+//     still need the masked per-pixel MC_WRITE().
+// This is still algorithmically the same per-pixel Gouraud dithering
+// -- same gouraud_dither_code() call, same result -- just without
+// paying for it twice per pixel.
+//
+// Follow-up (profiling, see docs/development-notes.md's cycle-counter
+// section): disassembly of the above showed the per-pixel DDA itself
+// -- a 32-bit add plus gouraud_dither_code()'s multi-byte signed
+// compares, four times per packed byte -- as the dominant cost. Now a
+// GOURAUD_FRAC_BITS-fractional-bit *16-bit* fixed point (intensity_fp
+// below), in the GOURAUD_INTENSITY_SHIFT-narrowed domain -- see that
+// constant's comment for the provably-safe bound and the small
+// precision trade-off it accepts.
 //
 // i0/i1 are the interpolated vertex_dot[] value at x0/x1 respectively
-// (see edge_scan_i()); intensity is linearly interpolated across the
-// span between them, one integer division per pixel -- simple and
-// obviously correct over clever, appropriate for a mode whose entire
-// point is to be measured, not hidden.
+// (see edge_scan_i()).
 static void fill_row_gouraud(int16_t y, int16_t x0, int16_t x1, int16_t i0,
                               int16_t i1) {
   uint8_t mc_x0 = (uint8_t)(x0 >> 1);
@@ -1468,15 +1510,72 @@ static void fill_row_gouraud(int16_t y, int16_t x0, int16_t x1, int16_t i0,
   uint8_t bit_row = (uint8_t)(y & 7);
   uint8_t yy = (uint8_t)y;
   int16_t span = mc_x1 - mc_x0;
-  int32_t di = (int32_t)i1 - i0;
 
-  for (uint8_t mc_x = mc_x0; mc_x <= mc_x1; mc_x++) {
-    int16_t intensity =
-        (span == 0) ? i0 : (int16_t)(i0 + di * (mc_x - mc_x0) / span);
-    uint8_t code = gouraud_dither_code(intensity, mc_x, yy);
-    uint8_t pos = mc_x & 3;
-    uint16_t off = row_off + (uint16_t)(mc_x >> 2) * 8 + bit_row;
-    MC_WRITE(off, pos, code);
+  // Narrow i0/i1 into the GOURAUD_INTENSITY_SHIFT domain (see that
+  // constant's comment for why this is safe) before the DDA, so it can
+  // run in 16-bit fixed point instead of 32-bit.
+  int16_t i0_s = (int16_t)(i0 >> GOURAUD_INTENSITY_SHIFT);
+  int16_t i1_s = (int16_t)(i1 >> GOURAUD_INTENSITY_SHIFT);
+
+  // GOURAUD_FRAC_BITS-fractional-bit fixed point: intensity_fp shifted
+  // right by GOURAUD_FRAC_BITS is the current pixel's (shifted)
+  // intensity; step_fp is added once per pixel (gouraud_step()) to
+  // move to the next. One division here, total, for the whole row --
+  // its numerator is computed in int32_t (cheap, once per row, unlike
+  // the per-pixel add below) then narrowed; GOURAUD_INTENSITY_SHIFT's
+  // comment proves that narrowing can't overflow.
+  int16_t intensity_fp = (int16_t)(i0_s << GOURAUD_FRAC_BITS);
+  int16_t step_fp =
+      (span == 0) ? 0
+                  : (int16_t)((((int32_t)(i1_s - i0_s)) << GOURAUD_FRAC_BITS) /
+                               span);
+
+  uint8_t byte0 = mc_x0 >> 2;
+  uint8_t byte1 = mc_x1 >> 2;
+  uint8_t pos0 = mc_x0 & 3;
+  uint8_t pos1 = mc_x1 & 3;
+
+  if (byte0 == byte1) {
+    uint16_t off = row_off + (uint16_t)byte0 * 8 + bit_row;
+    if (pos0 == 0 && pos1 == 3) {
+      back_bitmap[off] = gouraud_pack_byte(&intensity_fp, step_fp, mc_x0, yy);
+    } else {
+      for (uint8_t p = pos0; p <= pos1; p++) {
+        uint8_t code =
+            gouraud_step(&intensity_fp, step_fp, (uint8_t)(byte0 * 4 + p), yy);
+        MC_WRITE(off, p, code);
+      }
+    }
+    return;
+  }
+
+  uint16_t off0 = row_off + (uint16_t)byte0 * 8 + bit_row;
+  if (pos0 == 0) {
+    back_bitmap[off0] = gouraud_pack_byte(&intensity_fp, step_fp, mc_x0, yy);
+  } else {
+    for (uint8_t p = pos0; p <= 3; p++) {
+      uint8_t code =
+          gouraud_step(&intensity_fp, step_fp, (uint8_t)(byte0 * 4 + p), yy);
+      MC_WRITE(off0, p, code);
+    }
+  }
+
+  for (uint8_t b = byte0 + 1; b < byte1; b++) {
+    uint16_t off = row_off + (uint16_t)b * 8 + bit_row;
+    back_bitmap[off] =
+        gouraud_pack_byte(&intensity_fp, step_fp, (uint8_t)(b * 4), yy);
+  }
+
+  uint16_t off1 = row_off + (uint16_t)byte1 * 8 + bit_row;
+  if (pos1 == 3) {
+    back_bitmap[off1] =
+        gouraud_pack_byte(&intensity_fp, step_fp, (uint8_t)(byte1 * 4), yy);
+  } else {
+    for (uint8_t p = 0; p <= pos1; p++) {
+      uint8_t code =
+          gouraud_step(&intensity_fp, step_fp, (uint8_t)(byte1 * 4 + p), yy);
+      MC_WRITE(off1, p, code);
+    }
   }
 }
 
@@ -1692,8 +1791,8 @@ static void draw_faces_gouraud(void) {
 #define ALM_TEST_YMIN 30
 #define ALM_TEST_YMAX 169
 
-// TEMPORARY diagnostic pattern (Stage 2 ALM tuning, IMPLEMENTATION_PLAN.md)
-// -- added after the first real ALM render looked like visible
+// Diagnostic pattern (Stage 2 ALM tuning, IMPLEMENTATION_PLAN.md) --
+// added after the first real ALM render looked like visible
 // horizontal A/B stripes rather than a blended intermediate tone, to
 // separate two possible causes (the GOURAUD_ALM_COLOR_A/B pair itself
 // being too far apart in luminance, vs. digital/HDMI output simply
@@ -1853,12 +1952,23 @@ int main(void) {
     // this is keyed on color_ram_mode (a single flag), not buf_mode[]
     // (one per buffer). Same "only touch it on an actual change" idea,
     // just not tied to which buffer is being drawn.
-    if (color_ram_mode != render_mode) {
-      uint8_t color_ram_byte =
-          (render_mode == MODE_GOURAUD) ? GOURAUD_SHADE_HI : WIREFRAME_LINE_COLOR;
-      memset((void *)COLOR_RAM, color_ram_byte, 1000);
-      color_ram_mode = render_mode;
-    }
+    //
+    // The actual memset() is deferred to the buffer-flip's vertical-
+    // blank SEI() section below, not done here -- bug history: doing
+    // it here changes COLOR_RAM while the *old* front buffer is still
+    // the one on screen (color RAM isn't bank-switched, so both
+    // buffers share it), so a mode switch could briefly show the
+    // still-visible previous frame's face outlines/shading in the
+    // *new* mode's color for whatever's left of that frame's draw
+    // time -- e.g. switching MODE_FLAT -> MODE_GOURAUD would recolor
+    // the still-displayed flat frame's black outlines to
+    // GOURAUD_SHADE_HI before the flip. Computed here (once, from
+    // render_mode as it is for this frame) and applied atomically with
+    // the flip instead, so bitmap bank, color RAM, and ALM state all
+    // change together.
+    uint8_t pending_color_ram_change = (color_ram_mode != render_mode);
+    uint8_t pending_color_ram_byte =
+        (render_mode == MODE_GOURAUD) ? GOURAUD_SHADE_HI : WIREFRAME_LINE_COLOR;
     if (render_mode == MODE_FLAT) {
       light_faces(angle_x, angle_y);
       draw_faces_flat();
@@ -1897,18 +2007,27 @@ int main(void) {
     // Flip to the just-finished buffer at a fixed raster line (vertical
     // blank), so the switch itself never happens mid-scan -- the
     // display only ever shows a complete, previously-finished frame.
+    // Color RAM, the bank flip, and the ALM state all change together
+    // here, inside one SEI()/CLI() section, so nothing observable (the
+    // still-briefly-visible old buffer, or irq_handler()) ever sees
+    // one updated without the others -- see pending_color_ram_change's
+    // comment for the color-RAM half of why, and ALM_ACTIVE's comment
+    // (assigned below) for the ALM half. We're deep in vertical blank
+    // here (line 250), well past where any of this frame's own ALM
+    // firings could occur, so this can't race the chain it's about to
+    // arm, and there's ample margin before the next visible line for
+    // COLOR_RAM's up-to-1000-byte memset() to finish.
     wait_raster(250);
+    SEI();
+    if (pending_color_ram_change) {
+      memset((void *)COLOR_RAM, pending_color_ram_byte, 1000);
+      color_ram_mode = render_mode;
+    }
     CIA2.pra = (CIA2.pra & 0xfc) | bank_bits[next_buf];
     display_buf = next_buf;
     // Publish this now-displayed frame's ALM range right after the
     // flip, not before -- irq_handler() must never see ALM_YMIN/YMAX
-    // update ahead of the buffer they actually describe. SEI()/CLI()
-    // guards against the line-0 IRQ reading a torn combination (e.g.
-    // ALM_ACTIVE already 1 but ALM_YMAX still last frame's) -- we're
-    // deep in vertical blank here (line 250, well past where any of
-    // this frame's own ALM firings could occur), so this can't race
-    // the chain it's about to arm.
-    SEI();
+    // update ahead of the buffer they actually describe.
     ALM_ACTIVE = pending_alm_active;
     ALM_YMIN = pending_alm_ymin;
     ALM_YMAX = pending_alm_ymax;

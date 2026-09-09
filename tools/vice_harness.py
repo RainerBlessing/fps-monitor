@@ -268,15 +268,21 @@ delete
 ; one-frame margin against exactly that kind of drift, at a modest
 ; extra real-time cost (see below).
 ;
-; Only 3 goto's here, not 6 like the flat section above: each Gouraud
-; frame's per-pixel interpolation (fill_row_gouraud()'s 32-bit divide
-; per pixel) measured at ~25-30s of *real* wall-clock time under this
-; harness's monitor/checkpoint overhead (VICE evaluates the armed dd00
-; watch on every instruction -- see docs/development-notes.md on
-; monitor overhead), a genuine reflection of the cost this stage exists
-; to make visible, not a bug -- so keeping this section only as long as
-; the margin above is worth is what keeps the whole harness inside
-; run_vice()'s subprocess timeout.
+; Only 3 goto's here, not 6 like the flat section above: a Gouraud
+; frame still costs noticeably more real wall-clock time than a flat
+; one under this harness's monitor/checkpoint overhead (VICE evaluates
+; the armed dd00 watch on every instruction -- see
+; docs/development-notes.md on monitor overhead), a genuine reflection
+; of the cost this stage exists to make visible, not a bug -- so
+; keeping this section only as long as the margin above is worth is
+; what keeps the whole harness inside run_vice()'s subprocess timeout.
+; (Historical note: this was ~25-30s/frame before fill_row_gouraud()
+; was reworked from a division per pixel to a fixed-point DDA plus
+; byte-batched writes -- see that function's comment in src/main.c --
+; dropping to roughly a third of that. Also: running this harness
+; concurrently with a *visible* x64sc window -- e.g. one left open for
+; manual inspection -- measurably slows both down via CPU contention;
+; close any visible instance before trusting a timing-sensitive run.)
 fill {render_mode_addr:x} {render_mode_addr:x} 2
 
 watch store dd00 dd00
@@ -320,11 +326,24 @@ def run_vice():
         ],
         capture_output=True,
         text=True,
-        # 240s was plenty before MODE_GOURAUD existed; its per-pixel
-        # divide costs ~25-30s of real wall-clock per frame under this
-        # harness's monitor/checkpoint overhead (see the Gouraud
-        # section's comment in generate_vmon()), so the budget needs
-        # headroom for that even with the goto count there kept minimal.
+        # 240s was plenty before MODE_GOURAUD existed; its cost per ALM/
+        # Gouraud frame under this harness's monitor/checkpoint overhead
+        # (see the Gouraud section's comment in generate_vmon()) needed
+        # real headroom even with the goto count there kept minimal.
+        # fill_row_gouraud() reworked from a per-pixel division to a
+        # fixed-point DDA plus byte-batched writes (see its comment in
+        # src/main.c) measurably helped -- a full run has been observed
+        # as low as ~130s -- but 360s is kept rather than tightened:
+        # this machine also runs an ordinary desktop session (browser,
+        # games, etc.) whose *unrelated* CPU load varies a lot run to
+        # run and directly competes with x64sc for the same cores, so a
+        # single fast sample isn't a safe basis for a tighter budget.
+        # Two things worth checking before trusting a timeout failure
+        # here as a real regression: (1) another x64sc (e.g. a visible
+        # instance left open for manual inspection) running
+        # concurrently -- contention between two x64sc processes alone
+        # measurably slows both down; (2) general system load (`uptime`)
+        # at the time of the run.
         timeout=360,
     )
     return result.stdout

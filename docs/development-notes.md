@@ -442,3 +442,266 @@ cycle reduction) rather than the *wash* side. It should still lower
 the FPS floor at slower turbo multipliers where the pre-change cost
 was already straddling a frame boundary, and it stacks with whatever
 closes the remaining ~1.4-1.6x gap to the next boundary at 48 MHz.
+
+## Manually-addressed VIC buffers vs. the linker's automatic BSS placement
+
+**Setup**: the wireframe-cube demo's double buffers (`BUF_A_SCREEN`/
+`BUF_A_BITMAP`/`BUF_B_SCREEN`/`BUF_B_BITMAP` in `src/main.c`) are
+addressed via hardcoded pointer `#define`s at $4000-$7FFF/$8000-$BFFF,
+not linker-placed symbols -- the linker has no idea that region is
+reserved, since nothing in the object file ever references it by
+symbol.
+
+**What went wrong**: adding Stage 2 (Gouraud shading)'s per-scanline
+scan-conversion accumulators as plain `static int16_t[200]` arrays
+(`scan_xmin`/`scan_xmax`/`scan_imin`/`scan_imax`, now `SCAN_XMIN` etc.)
+let the compiler's normal BSS placement grow past $4000. Two things
+compounded this, one at a time as each got fixed:
+
+1. Adding the two *new* arrays (imin/imax) alone was enough to push
+   the *pre-existing*, unrelated `scan_xmax[]` itself past $4000,
+   overlapping `BUF_A_SCREEN`'s $4000-$43E7 window by ~100 bytes.
+2. Even after moving all four out to fixed addresses, Stage 2's ~6 new
+   rendering functions grew the static local-variable footprint
+   llvm-mos allocates for them enough that the *next* thing in line
+   (in one intermediate build) landed in the same danger zone.
+
+Neither showed up as a build error -- the linker doesn't know $4000+
+is off-limits, so it just placed things there. The failure mode: a
+buffer's screen RAM would get `memset()` to the correct value, then
+have a few hundred bytes silently reverted to stale data moments
+later, whenever a scan-conversion array happened to alias part of it.
+
+**Diagnosis**: `nm -n build/fps-monitor.prg.elf | grep <symbol>` showed
+the colliding array's linked address landing inside $4000-$43E7.
+Confirmed and localized further with a minimal, targeted headless-VICE
+probe (bypassing the full test harness): a hand-written `.vmon` script
+that pokes `render_mode` directly, then does a `goto`/`bsave` pair
+*per individual frame* instead of letting several frames elapse before
+one dump -- e.g.
+
+```
+fill <render_mode addr> <render_mode addr> 2
+watch store dd00 dd00
+goto
+bsave "scr_after_1.bin" 0 4000 43e7
+goto
+bsave "scr_after_2.bin" 0 4000 43e7
+```
+
+Comparing the dumps frame-by-frame showed buffer B's screen RAM
+perfectly correct right after its *own* draw, then partially reverted
+purely from buffer A's *next* frame executing -- a strong, specific
+signal that pointed straight at "something buffer-A-related is writing
+into buffer-B's address range," well before knowing it was a
+linker-placement issue at all.
+
+**Fix**: all four scan-conversion arrays now live at explicit fixed
+addresses (`#define SCAN_XMIN ((int16_t *)(SCRATCH_BASE)` etc. in
+`src/main.c`) in the unused gap between `BUF_A_SCREEN` ($4000-$43E7)
+and `BUF_A_BITMAP` ($6000-$7FFF) -- outside both windows the VIC
+actually reads, same manual-addressing style as the buffers
+themselves. Addresses are computed from one `SCRATCH_BASE` plus
+running offsets, not independently hand-typed literals, specifically
+so a later addition can't silently drift into an earlier one's space.
+On top of that, a project-local `src/link.ld` (see that file's own
+comment, and the one above `-Wl,-L,src` in `Makefile`/
+`tools/vice_harness.py`) shrinks the linker's usable RAM region to end
+at $3FFF, so any *future* BSS growth past that point becomes a hard
+link error ("region `ram' overflowed") instead of silent corruption.
+
+## llvm-mos's "imaginary register" zero-page pool is not interrupt-safe
+
+Two related bugs, both hit while adding Stage 2's ALM (Alternate Line
+Method) raster-IRQ chain to `irq_handler()` in `src/main.c`, both
+diagnosed with the same frame-by-frame dump technique described above.
+Worth knowing about before writing *any* interrupt handler with
+llvm-mos that shares state with the rest of the program.
+
+### Bug 1: a plain global can get auto-placed into the wrong zero-page pool
+
+`ALM_YMIN` and its siblings started as plain `static volatile uint8_t`
+globals. `nm -n` showed the compiler had placed *one* of them (only
+that one) at zero page $33 -- in the SDK's "extra zero page BSS" pool,
+the same pool it reuses for *unrelated* functions' locals under the
+assumption that two pieces of code never active "at the same time" can
+safely share a slot. That assumption holds for normal synchronous
+call/return control flow; it doesn't hold for a variable also written
+from an asynchronously-firing interrupt. Fixed the same way as the
+scan-conversion arrays above: explicit fixed addresses instead of
+letting the compiler choose.
+
+### Bug 2: the compiler's own codegen shares scratch with the SDK's memset()/memcpy()
+
+The bigger one, and *not* fixed by Bug 1's remedy. llvm-mos keeps a
+small pool of "imaginary registers" in zero page ($02-$25, 36 bytes --
+see `mos-platform/*/lib/imag-regs.ld` in the SDK) that the compiler
+uses as scratch for practically any expression needing a temp --
+including inside the SDK's own `memset()`/`memcpy()`, which use $04/$05
+as their *live destination pointer* while a copy loop is running
+(confirmed by disassembling `__memset`: `sta ($4),y`).
+
+`irq_handler()`'s own compiled body used that same $04 as scratch for
+an 8-bit `>=` comparison between two memory values (`ALM_LINE >=
+ALM_YMAX`) -- confirmed by disassembling several different ways of
+writing that comparison; all of them picked $04 in this compiler,
+regardless of how the operands were declared (plain globals, fixed
+addresses, locals -- doesn't matter). Minimal repro that shows the
+pattern in isolation:
+
+```c
+static volatile uint8_t a, b;
+volatile uint8_t out;
+__attribute__((noinline)) void cmp(void) {
+  if (a >= b) { out = 1; } else { out = 2; }
+}
+```
+compiles (at `-Os`, this SDK's clang) to `ldx a; ldy b; sty $4; cpx $4;
+...` -- loading `b` into a zero-page temp before comparing, instead of
+the seemingly-obvious `cpx b` (a valid 6502 addressing mode). Neither
+usage (memset's or the comparison's) is a bug on its own; the collision
+only exists because an interrupt can fire *while* the other one is
+mid-flight.
+
+**Effect**: an ALM IRQ firing in the middle of an unrelated `memset()`
+call elsewhere in the program silently clobbered that call's
+destination-pointer low byte, so it resumed writing to a near-random
+address for the rest of its loop. Same symptom shape as Bug 1 above:
+buffer B's screen RAM correct right after its own draw, then partially
+reverted to buffer A's *bitmap-clear byte* purely from buffer A's next
+frame running its own `memset()` -- with no code path that should ever
+connect the two buffers.
+
+**Considered and rejected**: `__attribute__((interrupt))`. It exists
+on this target and does the right kind of thing -- inspecting its
+generated prologue on a standalone test function showed it explicitly
+saving `$04` (`lda $4; pha`) before use, exactly the protection needed.
+But it also re-pushes A/X/Y and generates a function that ends in a
+plain `RTI`, which conflicts with this handler's actual entry/exit
+convention: it's reached via a `jmp` from the Kernal's IRQ stub, which
+has *already* pushed A/X/Y itself, and must exit via `jmp $ea81` (the
+Kernal's matching restore-and-RTI), not a second, redundant RTI.
+
+**Fix**: save/restore the *entire* imaginary-register pool ($02-$25,
+36 bytes) by hand, in inline asm, around `irq_handler()`'s whole body
+-- deliberately the whole pool, not just the one register this
+particular build happens to need, since a future edit to the function
+could get a different expression allocated to a different register
+with no compile-time signal that it needs the same protection. Cost:
+~1100 extra cycles per firing (`RasterIrqTests.MAX_SAFE_IRQ_CYCLES` in
+`tests/test_regressions.py` moved 1000 -> 1400 to match), only
+affordable at all because `MODE_GOURAUD`'s ALM chain already requires
+`MAX_TURBO_SPEED_INDEX`.
+
+## Two different STOPWATCH cycle counts for "one Gouraud frame" -- and why they don't contradict each other
+
+Two rounds of ad hoc profiling (ALM A/B cost isolation, then a
+rotate/light/fill/HUD breakdown, both via `tools/vice_harness.py`'s
+underlying technique -- a `watch store dd00 dd00` armed on the
+buffer-flip register, with the monitor's cycle-accurate STOPWATCH
+counter read at each stop) produced numbers that look contradictory at
+a glance: one full `MODE_GOURAUD` frame costing "~6-8 million cycles"
+in one measurement and "~137,000-177,000 cycles" in another. Both are
+correct measurements of the same STOPWATCH counter on the same code --
+they differ because they were taken under different emulator
+configurations, and that configuration must always be stated alongside
+any cycle number from this codebase or the two will look like
+conflicting results instead of the same fact measured two ways:
+
+- **No `-C64UTurbo`, plain `x64sc -default`** (1x speed, CPU and VIC-II
+  share one clock 1:1, matching stock C64/plain-VICE hardware): a full
+  `MODE_GOURAUD` frame costs on the order of 6-8 million STOPWATCH
+  cycles. `MODE_GOURAUD` explicitly requires turbo to look and behave
+  correctly on real hardware (see `MAX_TURBO_SPEED_INDEX`'s comment) --
+  running it without turbo isn't just "slower", it changes the ALM
+  raster IRQ's own behavior: `ALM_ACTIVE` stays published from one
+  buffer flip to the next, and at 1x speed that span covers *hundreds*
+  of real PAL frames (one flip-to-flip render takes several real
+  seconds at 1MHz), so the chain keeps re-triggering, aliased and
+  degraded, throughout the entire draw -- not the clean "fires once,
+  ~150 lines, done" shape it has under turbo. A no-turbo cycle count is
+  still useful as a rough, turbo-invariant *ordering* check (which
+  version is faster than which), but isn't representative of deployed
+  ALM behavior or real per-bucket costs.
+- **`-C64UTurbo` + `$D031` poked to `MAX_TURBO_SPEED_INDEX` (15)**,
+  matching how the program itself configures speed for `MODE_GOURAUD`
+  (see `poll_mode_keys()`'s '3'-key handler): the same full frame costs
+  ~137,000-177,000 STOPWATCH cycles -- roughly 45-50x fewer. This
+  isn't a measurement error: the C64U turbo patch decouples the CPU's
+  clock from the VIC-II's (matching real Ultimate 64/Elite-II turbo
+  hardware), so pure CPU work that doesn't contend for the shared bus
+  effectively executes "for free" in this shared cycle-accounting
+  domain, while the VIC-II's own raster timing is unaffected. Cross-
+  checked against the live FPS HUD: 137,592 cycles / 19,656 (one
+  nominal PAL frame's cycles at 1x) ≈ 7.0 real PAL frames per logical
+  frame, matching an observed "F07" (7 FPS) HUD reading almost exactly
+  -- good evidence the counter is being read correctly, not just an
+  unexplained discrepancy. This is the number that matters for
+  understanding deployed performance and for comparing sub-stage
+  costs against each other (e.g. the rotate/light/fill/HUD breakdown
+  below), since it reflects the actual turbo-enabled operating regime.
+  Frame-to-frame variation even within one steady rotation (observed:
+  ~118K up to ~177K across consecutive frames) is real too, not noise
+  -- it tracks the cube's currently-visible face area, confirming the
+  cost is genuinely rasterizer-proportional (more/larger filled faces
+  = more STOPWATCH cycles), not a fixed per-frame constant.
+
+**Rule of thumb for future profiling**: always state whether a cycle
+number was taken with or without `-C64UTurbo` (and, if with, at what
+`$D031` index) right next to the number itself -- never write down a
+bare cycle count without it.
+
+**One frame's cost breakdown**, turbo-enabled, one sampled rotation
+angle (176,904 cycles total; bracketed via `until <entry>` + `return`,
+VICE's step-out command -- it correctly tracks call depth through
+nested calls, unlike a naive "run until the next RTS"):
+
+| stage | cycles | share |
+|---|---:|---:|
+| bitmap clear + frame setup | 4,892 | 2.8% |
+| `rotate_and_project()` | 393 | 0.2% |
+| `light_gouraud_vertices()` | 569 | 0.3% |
+| culling (before 1st visible face) | 185 | 0.1% |
+| `fill_face_core()`, one face (edge setup + Gouraud fill) | 71,309 | 40.3% |
+| remaining visible faces (cull+fill) | 82,188 | 46.5% |
+| HUD + housekeeping + vblank-sync epilogue | 17,368 | 9.8% |
+
+`-Os` inlined `light_gouraud_vertices()`, `edge_scan_i()`, and
+`fill_row_gouraud()` into their respective callers, so only
+`rotate_and_project()`, `draw_faces_core()`, and `fill_face_core()`
+survive as separately-bracketable symbols -- the edge-setup/pure-fill
+split within `fill_face_core()` would need a forced `noinline` rebuild
+to isolate further. **Takeaway for the blog post**: nearly 87% of the
+frame is spent rasterizing shaded faces; the 3D transform and lighting
+math combined are under 1%. On a 6502, getting pixels on screen is the
+real problem, not the "interesting" 3D math.
+
+**Follow-up**: disassembling `gouraud_pack_byte()` (the above numbers'
+build) showed the per-pixel DDA step as a full 32-bit add plus two
+multi-byte signed compares against `GOURAUD_THRESHOLD`, four times per
+packed byte -- expensive on a register-starved 6502. Narrowed to a
+16-bit, `GOURAUD_FRAC_BITS`-fractional-bit fixed point by right-
+shifting `vertex_dot[]`-scale values by `GOURAUD_INTENSITY_SHIFT`
+first (see that constant's comment in `src/main.c` for the provably-
+safe bound, derived from `vertex_dot[]`'s own established ~+-10279
+range -- not just empirically hoped). Re-disassembled after: the add
+is now a clean 2-byte `adc`/`tax` pair, and each threshold compare a
+2-byte `cpx`/`sbc` pair -- the minimum possible for a 16-bit signed
+compare. Re-profiled at the *same* rotation angle (frame index is
+deterministic -- `angle_x`/`angle_y` advance by a fixed +1/+2 per
+frame regardless of wall-clock timing, so bracketing the Nth
+post-mode-switch frame in two separate runs compares the same visible
+geometry): `rotate_and_project()`/`light_gouraud_vertices()`/culling
+were unchanged (393->394, 569->544, 185->110 -- all near-noise, as
+expected for untouched code), confirming the two runs really did land
+on the same frame. The combined fill cost (`fill_face_core()` across
+all visible faces) dropped **153,497 -> 111,002 cycles, a 27.7%
+reduction** -- solid, and entirely attributable to the narrower DDA
+alone (no other change touched the fill path). The apparent
+HUD+housekeeping-bucket change (17,368 -> 1,019) in the same run is
+*not* a real effect worth reporting on its own: that bucket's tail end
+is `wait_raster(250)`, a busy-poll for an absolute raster line, whose
+cost is `(target_cycle - current_cycle) mod 19656` -- a sawtooth that
+depends on exactly which cycle the fill phase happens to finish on,
+not on how much real work happened. Don't compare that bucket
+run-to-run without accounting for this.

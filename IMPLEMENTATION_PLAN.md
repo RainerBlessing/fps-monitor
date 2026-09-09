@@ -294,6 +294,64 @@ sides of the ALM zone). `MODE_ALM_TEST` is left in the source as a
 permanent diagnostic tool for retuning `GOURAUD_ALM_COLOR_A/B` --
 edit those two `#define`s and rebuild, no code changes needed.
 
+External code review (2026-09-09) of the above found one correctness
+bug and one performance issue worth fixing before moving on, plus a
+double-buffering bug found separately; addressed in priority order:
+
+  - **ALM phase parity**: `ALM_NEXT_COLOR` at the start of each ALM
+    chain was always set to `GOURAUD_ALM_COLOR_A`, regardless of
+    `ALM_YMIN`'s own screen-line parity -- since `ALM_YMIN` shifts as
+    the cube rotates, this let the A/B assignment on any given physical
+    scanline flip from frame to frame, a source of shimmer independent
+    of the dithering itself. Fixed by locking the phase to
+    `ALM_YMIN`'s own parity (`(ALM_YMIN & 1) ? COLOR_B : COLOR_A`), the
+    same screen-space anchoring `gouraud_bayer2x2[]` already uses for
+    its x&1/y&1 dither pattern.
+  - **Color RAM double-buffering bug**: `COLOR_RAM` ($D800) isn't
+    bank-switched -- it's one physical array shared by both VIC banks
+    -- so the `memset()` on a render-mode switch was previously applied
+    immediately, while the *old* front buffer was still displayed,
+    corrupting what was currently on screen for up to one frame. Fixed
+    by splitting the decision (compute `pending_color_ram_change`
+    where the mode switch is detected) from the effect (apply the
+    `memset()` inside the existing SEI-protected vblank/flip block,
+    atomically with the CIA2 bank flip and the ALM state publish).
+  - **Gouraud fill performance**: `fill_row_gouraud()` did one 32-bit
+    integer division per pixel to interpolate intensity, and wrote one
+    pixel at a time via masked read-modify-write even in the interior
+    of a span. Reworked to match `fill_row()`'s existing fast-path
+    structure: an 8.8 fixed-point DDA (one division per *row*, then
+    pure addition per pixel, via new `gouraud_step()`) replaces the
+    per-pixel divide, and interior bytes fully covered by the span are
+    packed 4-pixels-to-a-byte (`gouraud_pack_byte()`) and written with
+    a single plain store instead of 4 masked RMW cycles -- only the (at
+    most two) partial edge bytes of a span still need per-pixel masked
+    writes. Measured (isolated STOPWATCH probes, not just theoretical):
+    per-Gouraud-frame cost dropped roughly 3-4x (~20-25M cycles before,
+    ~6-8M after); full `make test` wall-clock dropped from the
+    ~280s-class baseline to a clean 127.8s run, all 13 tests still
+    passing.
+  - **Cleanup**: consolidated the four SCAN_X*/SCAN_I* and six ALM
+    state addresses from independently-hand-maintained literal hex
+    constants into offsets from one `SCRATCH_BASE`; verified via `nm`
+    that `raster_ticks`/`second_flag` land in plain BSS, not zero page,
+    with no overlap; moved the long forensic bug-history accounts (the
+    two bullet points above this note, and the imaginary-register /
+    memset collision) into `docs/development-notes.md`, leaving short
+    pointers in `src/main.c`; fixed stale comments describing
+    MODE_GOURAUD as sharing MODE_FLAT's two fixed colors (it has had
+    its own four-code palette since ALM landed) and describing
+    `MODE_ALM_TEST` as temporary (it's a permanent tuning tool, per the
+    note above).
+
+  Deliberately not done this round (per reviewer's own priority
+  ordering): rewriting the ALM raster-IRQ fast path in hand-written
+  assembly to avoid the imaginary-register save/restore cost on every
+  ALM line -- worth doing once profiling says it's the next bottleneck,
+  not before; and the known quad/triangle barycentric interpolation
+  seam noted above -- a correctness improvement to defer until after
+  the IRQ path is settled.
+
 ## Stage 3: C64U Custom-Palette Gouraud (hardware-specific variant)
 **Goal**: A third comparison point beyond "Stage 2 on any C64" --
 replace the 16 stock VIC-II hardware colors with a custom-authored
